@@ -2,16 +2,19 @@
 #include <Arduino.h>
 
 #define NODE_ID_VISION       1
+#define NODE_ID_SOIL_TEMP    2
+
 #define HEADER_TELEMETRY     0x01
 #define HEADER_IMG_CHUNK     0x02
 #define HEADER_CMD_SNAP      0x03
+#define HEADER_NODE2_DATA    0x04
 #define CHUNK_DATA_SIZE      230  // ขนาดข้อมูลภาพต่อแพ็กเกจ (< 250 bytes ตามข้อจำกัด ESP-NOW)
 
 // สถานะสุขภาพพืชจากการวิเคราะห์ภาพบน Node 1
 enum PlantHealthCode : uint8_t {
-  PLANT_HEALTHY = 0,   // ใบเขียวปกติ
-  PLANT_DRY_STRESS = 1,// ใบเริ่มเหลือง/ขาดน้ำ
-  PLANT_ABNORMAL = 2   // ผิดปกติ/โรคพืช
+  PLANT_HEALTHY    = 0,  // ใบเขียวปกติ
+  PLANT_DRY_STRESS = 1,  // ใบเริ่มเหลือง/ขาดน้ำ
+  PLANT_ABNORMAL   = 2   // ผิดปกติ/โรคพืช
 };
 
 #pragma pack(push, 1)
@@ -38,4 +41,13 @@ typedef struct {
   uint8_t  header;        // 0x03 (Gateway สั่งถ่ายภาพทันที)
   uint8_t  command;       // 1 = Capture Now
 } CommandPacket;
+
+typedef struct {
+  uint8_t  header;        // 0x04 (ข้อมูลความชื้นดิน + อุณหภูมิ จาก Node 2)
+  uint8_t  node_id;       // 2
+  int16_t  soil_raw;      // ค่า ADC ดิบ (0 - 4095)
+  uint8_t  soil_pct;      // ความชื้นในดิน (0 - 100%)
+  float    temp_c;        // อุณหภูมิจาก KY-001 (°C)
+  uint32_t uptime_sec;
+} Node2TelemetryPacket;
 #pragma pack(pop)

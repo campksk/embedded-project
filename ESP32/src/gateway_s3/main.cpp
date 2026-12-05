@@ -3,8 +3,6 @@
 #include <WiFiClientSecure.h>
 #include <esp_now.h>
 #include <Wire.h>
-#include <OneWire.h>
-#include <DallasTemperature.h>
 #include <Adafruit_VL53L0X.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
@@ -24,43 +22,48 @@ const char* MQTT_TOPIC_CMD  = "smartpot/cedt/gateway/cmd";
 
 // ใส่ URL ของ Discord Webhook (รูปแบบ https://discord.com/api/webhooks/...)
 const char* DISCORD_WEBHOOK_URL = "YOUR_DISCORD_WEBHOOK_URL";
-// MAC Address ของ Node 1 (ESP32-WROVER-CAM) สำหรับส่งคำสั่งถ่ายภาพด่วน
-uint8_t node1MAC[] = {0x1C, 0x8F, 0x57, 0xA0, 0xC2, 0xEC};
 
-// ===== 2. พินอุปกรณ์บน ESP32-S3 =====
-#define PIN_SOIL_ADC      4
-#define PIN_TEMP_1WIRE    5
+// MAC Address ของ Sensor Node ทั้ง 2 ตัว
+uint8_t node1MAC[] = {0x1C, 0x8F, 0x57, 0xA0, 0xC2, 0xEC}; // Node 1 (ESP32-WROVER-CAM)
+uint8_t node2MAC[] = {0x80, 0xB5, 0x4E, 0xC1, 0xB3, 0xF4}; // <-- แก้เป็น MAC ของ Node 2 (ESP32-S3)
+
+// ===== 2. พินอุปกรณ์ที่เหลืออยู่บน Gateway (ESP32-S3) =====
 #define PIN_RELAY_PUMP    6
 #define PIN_I2C_SDA       8
 #define PIN_I2C_SCL       9
 #define PIN_FLOW_PULSE    12
 #define AH172_ADDR        0x29
 #define RELAY_ACTIVE_LOW  true
+
 // ===== 3. เกณฑ์ควบคุม Closed-Loop และความปลอดภัย =====
-const int   SOIL_DRY_RAW        = 3200;
-const int   SOIL_WET_RAW        = 1300;
-const float TANK_HEIGHT_CM      = 70.0;
-const float FLOW_CALIB_FACTOR   = 98.0;
-const int   SOIL_TRIGGER_PCT    = 35;     // รดน้ำเมื่อความชื้นดินต่ำกว่า 35%
-const float MIN_WATER_LEVEL_PCT = 10.0;   // ห้ามเปิดปั๊มถ้าน้ำในถังเหลือต่ำกว่า 10% (กันปั๊มไหม้)
-const float TARGET_WATER_ML     = 150.0;  // ปริมาณน้ำที่จ่ายต่อรอบ (150 mL)
-const unsigned long MAX_PUMP_MS = 15000;  // ตัดปั๊มอัตโนมัติหากเกิน 15 วินาที (Safety Timeout)
+const float TANK_HEIGHT_CM          = 70.0;
+const float FLOW_CALIB_FACTOR       = 98.0;
+const int   SOIL_TRIGGER_PCT        = 35;     // รดน้ำเมื่อความชื้นดินต่ำกว่า 35%
+const float MIN_WATER_LEVEL_PCT     = 10.0;   // ห้ามเปิดปั๊มถ้าน้ำในถังเหลือต่ำกว่า 10% (กันปั๊มไหม้)
+const float TARGET_WATER_ML         = 150.0;  // ปริมาณน้ำที่จ่ายต่อรอบ (150 mL)
+const unsigned long MAX_PUMP_MS     = 15000;  // ตัดปั๊มอัตโนมัติหากเกิน 15 วินาที (Safety Timeout)
 const unsigned long WATER_COOLDOWN_MS = 600000; // เว้นระยะ 10 นาทีหลังรดน้ำ
+const unsigned long NODE_STALE_MS   = 30000;  // ถือว่าข้อมูล Node เก่าเกินไปหากขาดการติดต่อเกิน 30 วิ
+
 // ===== ออบเจกต์และตัวแปรสถานะ =====
-OneWire oneWire(PIN_TEMP_1WIRE);
-DallasTemperature tempSensor(&oneWire);
 Adafruit_VL53L0X lox = Adafruit_VL53L0X();
 WiFiClient wifiClient;
 PubSubClient mqtt(wifiClient);
 
-bool hasAH172  = false;
-bool hasDS18B20 = false;
+bool hasAH172 = false;
 
-// ข้อมูลล่าสุดจาก Node 1 (ESP-NOW)
-float node1Lux           = -1.0f;
-uint8_t node1PlantStatus = PLANT_HEALTHY;
-float node1AiConf        = 0.0f;
+// ข้อมูลล่าสุดจาก Node 1 (ESP-NOW: กล้อง + แสง)
+float node1Lux              = -1.0f;
+uint8_t node1PlantStatus    = PLANT_HEALTHY;
+float node1AiConf           = 0.0f;
 unsigned long lastNode1Seen = 0;
+
+// ข้อมูลล่าสุดจาก Node 2 (ESP-NOW: ความชื้นดิน + อุณหภูมิ)
+int   node2SoilRaw          = -1;
+int   node2SoilPct          = -1;
+float node2TempC            = -1.0f;
+unsigned long lastNode2Seen = 0;
+
 // บัฟเฟอร์ประกอบไฟล์ภาพ JPEG จาก Node 1 (สูงสุด 64 KB)
 #define MAX_IMAGE_SIZE 65536
 uint8_t *imgBuffer       = nullptr;
@@ -69,6 +72,7 @@ uint16_t currentImgId    = 0;
 uint16_t receivedChunks  = 0;
 volatile bool imageReadyToUpload = false;
 String pendingDiscordReason = "";
+
 // ตัวแปรคุมปั๊มและการไหล
 volatile uint32_t flowPulseCount = 0;
 // The ISR counter is free-running; never reset it between sessions.
@@ -79,6 +83,10 @@ unsigned long lastWateredTime    = 0;
 unsigned long lastPublishTime    = 0;
 
 void IRAM_ATTR onFlowPulse() { flowPulseCount++; }
+
+bool isNode2Fresh(unsigned long now) {
+  return (lastNode2Seen > 0) && (now - lastNode2Seen <= NODE_STALE_MS);
+}
 
 // Phase 3: snapshot the ISR counter without resetting it.
 void updateFlowMeter(uint32_t now) {
@@ -97,7 +105,6 @@ void setPump(bool on) {
 
   const bool wasRunning = pumpRunning;
   pumpRunning = on;
-  // Original hardware pin and relay polarity are unchanged.
   digitalWrite(PIN_RELAY_PUMP, RELAY_ACTIVE_LOW ? (on ? LOW : HIGH) : (on ? HIGH : LOW));
   if (on) {
     if (!wasRunning) {
@@ -111,19 +118,21 @@ void setPump(bool on) {
     Serial.println("[PUMP] >>> STOPPED <<<");
   }
 }
+
 void requestNode1Snapshot(const String &reason) {
   pendingDiscordReason = reason;
   CommandPacket cmd = {HEADER_CMD_SNAP, 1};
   esp_now_send(node1MAC, (uint8_t*)&cmd, sizeof(cmd));
 }
 
-// ===== รับข้อมูล ESP-NOW จาก Node 1 =====
+// ===== รับข้อมูล ESP-NOW จาก Node 1 และ Node 2 =====
 #if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 1, 0)
 void onEspNowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
 #else
 void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
 #endif
   if (len < 1) return;
+
   if (data[0] == HEADER_TELEMETRY && len == sizeof(TelemetryPacket)) {
     TelemetryPacket pkt;
     memcpy(&pkt, data, sizeof(pkt));
@@ -131,6 +140,14 @@ void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
     node1PlantStatus = pkt.plant_status;
     node1AiConf      = pkt.ai_confidence;
     lastNode1Seen    = millis();
+  }
+  else if (data[0] == HEADER_NODE2_DATA && len == sizeof(Node2TelemetryPacket)) {
+    Node2TelemetryPacket pkt;
+    memcpy(&pkt, data, sizeof(pkt));
+    node2SoilRaw  = pkt.soil_raw;
+    node2SoilPct  = pkt.soil_pct;
+    node2TempC    = pkt.temp_c;
+    lastNode2Seen = millis();
   }
   else if (data[0] == HEADER_IMG_CHUNK && len >= 10 && imgBuffer != nullptr) {
     ImageChunkPacket pkt;
@@ -153,6 +170,7 @@ void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
     }
   }
 }
+
 // ===== ส่งแจ้งเตือน + แนบรูปภาพเข้า Discord Webhook =====
 void sendDiscordWithImage(const String &message, const uint8_t *jpgData, size_t jpgLen) {
   String url = String(DISCORD_WEBHOOK_URL);
@@ -166,6 +184,7 @@ void sendDiscordWithImage(const String &message, const uint8_t *jpgData, size_t 
     Serial.println("[DISCORD] Connection failed");
     return;
   }
+
   String boundary = "----SmartPotBoundary7MA4YWxkTrZu0gW";
   String jsonPayload = "{\"content\":\"" + message + "\"}";
 
@@ -202,6 +221,7 @@ void sendDiscordWithImage(const String &message, const uint8_t *jpgData, size_t 
   client.stop();
   Serial.println("[DISCORD] Notification sent!");
 }
+
 // ===== รับคำสั่งควบคุมระยะไกลจาก Dashboard ผ่าน MQTT =====
 void onMqttMessage(char* topic, byte* payload, unsigned int length) {
   String msg;
@@ -213,6 +233,7 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
     requestNode1Snapshot("สั่งถ่ายภาพอัปเดตผ่าน Dashboard");
   }
 }
+
 void ensureConnections() {
   if (WiFi.status() != WL_CONNECTED) {
     WiFi.begin(WIFI_SSID, WIFI_PASS);
@@ -228,20 +249,20 @@ void ensureConnections() {
     }
   }
 }
+
 void setup() {
   Serial.begin(115200);
   delay(2500); // รอพอร์ต USB-CDC ของ ESP32-S3 เชื่อมต่อกับคอมพิวเตอร์
-  Serial.println("\n=== Smart Pot: Gateway (Production) ===");
+  Serial.println("\n=== Smart Pot: Gateway (2 Sensor Nodes) ===");
 
-  // 1. แสดง MAC Address ทันที (ไม่ต้องรอต่อสายเซนเซอร์หรือ Wi-Fi)
+  // 1. แสดง MAC Address ทันที
   WiFi.mode(WIFI_STA);
   Serial.printf("[INFO] Gateway MAC: %s\n", WiFi.macAddress().c_str());
 
-  // 2. ตั้งค่าขารีเลย์และ ADC
+  // 2. ตั้งค่าขารีเลย์
   pinMode(PIN_RELAY_PUMP, OUTPUT);
   setPump(false);
-  analogReadResolution(12);
-  pinMode(PIN_SOIL_ADC, INPUT);
+
   // 3. เช็กก่อนว่าต่อสาย AH172 (0x29) แล้วหรือยัง เพื่อไม่ให้ขึ้น Error -1 รัวๆ
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
   Wire.beginTransmission(AH172_ADDR);
@@ -252,10 +273,8 @@ void setup() {
     hasAH172 = false;
     Serial.println("[INFO] AH172 not connected yet (skipping I2C init)");
   }
-  // 4. ตั้งค่าอุณหภูมิและโฟลว์เซนเซอร์
-  tempSensor.begin();
-  hasDS18B20 = (tempSensor.getDeviceCount() > 0);
 
+  // 4. ตั้งค่าโฟลว์เซนเซอร์
   pinMode(PIN_FLOW_PULSE, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(PIN_FLOW_PULSE), onFlowPulse, FALLING);
 
@@ -268,18 +287,25 @@ void setup() {
     Serial.println("[MQTT] Buffer allocation failed");
   }
 
-  // 5. เชื่อมต่อ Wi-Fi และตั้งค่า ESP-NOW
+  // 5. เชื่อมต่อ Wi-Fi และตั้งค่า ESP-NOW สำหรับทั้ง Node 1 และ Node 2
   ensureConnections();
   Serial.printf("[INFO] WiFi Channel: %d\n", WiFi.channel());
+
   if (esp_now_init() == ESP_OK) {
     esp_now_register_recv_cb(onEspNowRecv);
-    esp_now_peer_info_t peer = {};
-    memcpy(peer.peer_addr, node1MAC, 6);
-    peer.channel = 0;
-    peer.encrypt = false;
-    esp_now_add_peer(&peer);
-  }
 
+    esp_now_peer_info_t peer1 = {};
+    memcpy(peer1.peer_addr, node1MAC, 6);
+    peer1.channel = 0;
+    peer1.encrypt = false;
+    esp_now_add_peer(&peer1);
+
+    esp_now_peer_info_t peer2 = {};
+    memcpy(peer2.peer_addr, node2MAC, 6);
+    peer2.channel = 0;
+    peer2.encrypt = false;
+    esp_now_add_peer(&peer2);
+  }
 }
 
 void loop() {
@@ -306,26 +332,26 @@ void loop() {
       setPump(false);
     }
   }
+
   // 2. อัปโหลดภาพขึ้น Discord ทันทีเมื่อรับชิ้นส่วนภาพจาก Node 1 ครบ
   if (imageReadyToUpload) {
     imageReadyToUpload = false;
     String msg = "🌿 **Smart Pot Report** (" + (pendingDiscordReason.length() ? pendingDiscordReason : "อัปเดตตามรอบเวลา") + ")" +
+                 "\\n• ความชื้นดิน: " + (isNode2Fresh(now) ? String(node2SoilPct) + "%" : "N/A") +
+                 " | อุณหภูมิ: " + (isNode2Fresh(now) ? String(node2TempC, 1) + "°C" : "N/A") +
                  "\\n• แสง: " + String(node1Lux, 1) + " lx | สถานะใบ: " + String(node1PlantStatus);
     sendDiscordWithImage(msg, imgBuffer, imgTotalBytes);
     pendingDiscordReason = "";
   }
-  // 3. อ่านเซนเซอร์บน Gateway, ตัดสินใจรดน้ำ และส่ง MQTT ทุก 5 วินาที
+
+  // 3. อ่านเซนเซอร์บน Gateway, รวมข้อมูลจาก Node 2 และส่ง MQTT ทุก 5 วินาที
   if (now - lastPublishTime >= 5000) {
     lastPublishTime = now;
 
-    int soilRaw = analogRead(PIN_SOIL_ADC);
-    int soilPct = constrain(map(soilRaw, SOIL_DRY_RAW, SOIL_WET_RAW, 0, 100), 0, 100);
+    const bool node2Fresh = isNode2Fresh(now);
+    const int   soilPct   = node2Fresh ? node2SoilPct : -1;
+    const float tempC     = node2Fresh ? node2TempC   : -1.0f;
 
-    float tempC = -1.0f;
-    if (hasDS18B20) {
-      tempSensor.requestTemperatures();
-      tempC = tempSensor.getTempCByIndex(0);
-    }
     float waterPct = -1.0f;
     if (hasAH172) {
       VL53L0X_RangingMeasurementData_t m;
@@ -335,10 +361,13 @@ void loop() {
         waterPct = (constrain(TANK_HEIGHT_CM - distCm, 0.0f, TANK_HEIGHT_CM) / TANK_HEIGHT_CM) * 100.0f;
       }
     }
-    // Closed-loop Decision: ดินแห้ง หรือ AI พบว่าใบเหี่ยวขาดน้ำ
-    bool needWater = (soilPct < SOIL_TRIGGER_PCT) || (node1PlantStatus == PLANT_DRY_STRESS);
+
+    // Closed-loop Decision: ดินแห้ง (ต้องเป็นค่าล่าสุดจาก Node 2 เท่านั้น) หรือ AI พบว่าใบเหี่ยวขาดน้ำ
+    bool soilDry    = node2Fresh && (soilPct >= 0) && (soilPct < SOIL_TRIGGER_PCT);
+    bool needWater  = soilDry || (node1PlantStatus == PLANT_DRY_STRESS);
     bool cooldownOk = (lastWateredTime == 0) || (now - lastWateredTime >= WATER_COOLDOWN_MS);
-    bool tankOk = (waterPct < 0) || (waterPct >= MIN_WATER_LEVEL_PCT);
+    bool tankOk     = (waterPct < 0) || (waterPct >= MIN_WATER_LEVEL_PCT);
+
     if (!pumpRunning && needWater && cooldownOk && tankOk) {
       Serial.println("[AUTO] Triggering closed-loop watering...");
       setPump(true);
@@ -346,24 +375,26 @@ void loop() {
     } else if (!pumpRunning && needWater && !tankOk) {
       Serial.println("[WARN] Need water but tank level is too low!");
     }
-    // แพ็ก JSON ส่งเข้า MQTT Broker (สำหรับ Dashboard)
+
+    // แพ็ก JSON ส่งเข้า MQTT Broker (รักษา Key เดิมทั้งหมด + เพิ่มสถานะ Node 2)
     JsonDocument doc;
-    doc["gateway_id"] = "GW_01";
-    doc["soil_pct"]   = soilPct;
-    doc["temp_c"]     = tempC;
-    doc["water_pct"]  = waterPct;
-    doc["pump_on"]    = pumpRunning;
-    doc["node1_lux"]  = node1Lux;
-    doc["ai_status"]  = node1PlantStatus;
-    doc["ai_conf"]    = node1AiConf;
+    doc["gateway_id"]   = "GW_01";
+    doc["soil_pct"]     = soilPct;
+    doc["temp_c"]       = tempC;
+    doc["water_pct"]    = waterPct;
+    doc["pump_on"]      = pumpRunning;
+    doc["node1_lux"]    = node1Lux;
+    doc["ai_status"]    = node1PlantStatus;
+    doc["ai_conf"]      = node1AiConf;
+    doc["node2_online"] = node2Fresh;
 
     // Phase 3: preserve all existing fields and append flow telemetry.
     const uint32_t sampleNow = millis();
     updateFlowMeter(sampleNow);
-    doc["flow_lpm"] = flowMeter.flowLpm();
+    doc["flow_lpm"]         = flowMeter.flowLpm();
     doc["session_water_ml"] = flowMeter.sessionMl();
-    doc["total_water_ml"] = flowMeter.totalMl();
-    doc["uptime_ms"] = sampleNow;
+    doc["total_water_ml"]   = flowMeter.totalMl();
+    doc["uptime_ms"]        = sampleNow;
 
     char jsonBuf[512];
     if (measureJson(doc) < sizeof(jsonBuf)) {
@@ -377,6 +408,7 @@ void loop() {
       Serial.println("[MQTT] JSON too large");
     }
   }
+
   if (Serial.available() && Serial.read() == 'm') {
     Serial.printf("[INFO] Gateway MAC: %s | Channel: %d\n",
                   WiFi.macAddress().c_str(), WiFi.channel());
