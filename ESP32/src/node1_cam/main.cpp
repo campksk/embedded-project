@@ -18,7 +18,7 @@
 
 // ===== 1. ตั้งค่า MAC Address ของ Gateway และชื่อ Wi-Fi เพื่อล็อก Channel =====
 uint8_t gatewayMAC[]   = {0x8C, 0x45, 0x98, 0x90, 0x62, 0xBC}; // <-- แก้เป็น MAC ของ ESP32-S3
-const char* targetSSID = "camp_.ksk";                     // <-- ชื่อ Wi-Fi 2.4GHz เดียวกับ Gateway
+const char* targetSSID = "YOUR_WIFI_SSID";                     // <-- ชื่อ Wi-Fi 2.4GHz เดียวกับ Gateway
 const uint8_t fallbackChannel = 1;
 
 // ===== 2. พินกล้อง OV3660 =====
