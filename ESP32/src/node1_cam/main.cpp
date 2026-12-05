@@ -1,3 +1,4 @@
+// ===== ไฟล์: ESP32/src/node1_cam/main.cpp (Sensor Node 1: ESP32-WROVER-CAM) =====
 #include <Arduino.h>
 #include "esp_camera.h"
 #include "img_converters.h"
@@ -30,15 +31,13 @@ const uint8_t fallbackChannel = 1;
 #define HREF_GPIO_NUM    23
 #define PCLK_GPIO_NUM    22
 
-// ===== 3. พินเซนเซอร์แสง BH1750FVI (I2C Bus 1) =====
+// ===== 3. พินเซนเซอร์แสง BH1750FVI (ใช้ Wire1 = I2C Port 1 แยกจากกล้อง) =====
 #define I2C_SDA_PIN      14
 #define I2C_SCL_PIN      13
 #define BH1750_ADDR      0x23
 
-TwoWire I2C_Light = TwoWire(1);
-
 // ตั้งรอบเวลาส่งข้อมูล
-const unsigned long TELEMETRY_INTERVAL_MS = 15000;   // ส่งค่าแสงทุก 15 วินาที
+const unsigned long TELEMETRY_INTERVAL_MS = 15000;   // ส่งค่าแสง + สถานะ AI ทุก 15 วินาที
 const unsigned long PHOTO_INTERVAL_MS     = 1800000; // ส่งภาพอัตโนมัติทุก 30 นาที (หรือเมื่อ Gateway สั่ง)
 
 unsigned long lastTelemetryTime = 0;
@@ -48,25 +47,27 @@ volatile bool triggerSnapNow    = false;
 volatile bool sendDone          = false;
 volatile bool sendSuccess       = false;
 
+bool hasBH1750                 = false;
 uint8_t lastPlantStatus         = PLANT_HEALTHY;
 float lastAiConfidence          = 0.90f;
 
-// ===== Low-level I2C Driver สำหรับ BH1750FVI =====
+// ===== Low-level I2C Driver สำหรับ BH1750FVI (Wire1) =====
 bool initBH1750() {
-  I2C_Light.begin(I2C_SDA_PIN, I2C_SCL_PIN, 100000);
-  I2C_Light.beginTransmission(BH1750_ADDR);
-  I2C_Light.write(0x01); // Power On
-  if (I2C_Light.endTransmission() != 0) return false;
+  Wire1.begin(I2C_SDA_PIN, I2C_SCL_PIN, 100000);
+  Wire1.beginTransmission(BH1750_ADDR);
+  Wire1.write(0x01); // Power On
+  if (Wire1.endTransmission() != 0) return false;
+
   delay(10);
-  I2C_Light.beginTransmission(BH1750_ADDR);
-  I2C_Light.write(0x10); // Continuous High-Res Mode (1 lx)
-  return (I2C_Light.endTransmission() == 0);
+  Wire1.beginTransmission(BH1750_ADDR);
+  Wire1.write(0x10); // Continuous High-Res Mode (1 lx)
+  return (Wire1.endTransmission() == 0);
 }
 
 float readBH1750Lux() {
-  I2C_Light.requestFrom(BH1750_ADDR, 2);
-  if (I2C_Light.available() == 2) {
-    uint16_t raw = ((uint16_t)I2C_Light.read() << 8) | I2C_Light.read();
+  if (!hasBH1750) return -1.0f;
+  if (Wire1.requestFrom((uint8_t)BH1750_ADDR, (uint8_t)2) == 2) {
+    uint16_t raw = ((uint16_t)Wire1.read() << 8) | Wire1.read();
     return raw / 1.2f;
   }
   return -1.0f;
@@ -119,9 +120,11 @@ uint8_t detectRouterChannel(const char* ssid) {
 }
 
 bool initCamera() {
-  camera_config_t config;
-  config.ledc_channel = LEDC_CHANNEL_0;
-  config.ledc_timer   = LEDC_TIMER_0;
+  camera_config_t config = {}; // ล้างค่าขยะใน Struct ทั้งหมดก่อนใช้งาน
+  config.ledc_channel  = LEDC_CHANNEL_0;
+  config.ledc_timer    = LEDC_TIMER_0;
+  config.sccb_i2c_port = 0;    // ล็อกกล้องให้ใช้ I2C Port 0 (แยกจาก Wire1 ที่ใช้ Port 1)
+
   config.pin_d0 = Y2_GPIO_NUM; config.pin_d1 = Y3_GPIO_NUM;
   config.pin_d2 = Y4_GPIO_NUM; config.pin_d3 = Y5_GPIO_NUM;
   config.pin_d4 = Y6_GPIO_NUM; config.pin_d5 = Y7_GPIO_NUM;
@@ -158,7 +161,6 @@ bool initCamera() {
 
 // ===== On-Device Plant Health Analysis (วิเคราะห์สีใบจากภาพจริงใน PSRAM) =====
 void analyzeLeafHealth(camera_fb_t *fb, uint8_t &statusOut, float &confOut) {
-  // แปลง JPEG เป็น RGB888 ใน PSRAM เพื่อคำนวณสัดส่วนสีเขียว vs สีเหลือง/น้ำตาลของใบไม้
   size_t rgbLen = fb->width * fb->height * 3;
   uint8_t *rgbBuf = (uint8_t*)ps_malloc(rgbLen);
   if (!rgbBuf) {
@@ -171,7 +173,6 @@ void analyzeLeafHealth(camera_fb_t *fb, uint8_t &statusOut, float &confOut) {
     uint32_t greenPixels = 0;
     uint32_t yellowBrownPixels = 0;
 
-    // สุ่มตรวจทุกๆ 4 พิกเซลเพื่อความเร็ว (< 15 ms)
     for (size_t i = 0; i < rgbLen; i += 12) {
       uint8_t r = rgbBuf[i];
       uint8_t g = rgbBuf[i + 1];
@@ -260,11 +261,15 @@ void setup() {
   Serial.println("\n=== Smart Pot: Node 1 (Production) ===");
 
   if (!initCamera()) {
-    Serial.println("[ERR] Camera init failed, restarting...");
+    Serial.println("[ERR]  Camera init failed, restarting...");
     delay(2000);
     ESP.restart();
   }
-  initBH1750();
+  Serial.println("[OK]   OV3660 Camera ready (I2C Port 0)");
+
+  hasBH1750 = initBH1750();
+  Serial.println(hasBH1750 ? "[OK]   BH1750FVI ready (SDA=14, SCL=13)"
+                           : "[WARN] BH1750FVI not found (SDA=14, SCL=13)");
 
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
@@ -274,7 +279,10 @@ void setup() {
   esp_wifi_set_promiscuous(false);
   Serial.printf("[WIFI] Node 1 MAC: %s | Channel: %u\n", WiFi.macAddress().c_str(), ch);
 
-  if (esp_now_init() != ESP_OK) return;
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("[ERR]  ESP-NOW init failed");
+    return;
+  }
   esp_now_register_send_cb(onDataSent);
   esp_now_register_recv_cb(onDataRecv);
 
