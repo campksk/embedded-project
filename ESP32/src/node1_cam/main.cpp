@@ -5,7 +5,6 @@
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
-#include <Wire.h>
 #include <esp_heap_caps.h>
 #include <math.h>
 #include <TensorFlowLite_ESP32.h>
@@ -39,10 +38,10 @@ const uint8_t fallbackChannel = 1;
 #define HREF_GPIO_NUM    23
 #define PCLK_GPIO_NUM    22
 
-// ===== 3. พินเซนเซอร์แสง BH1750FVI (ใช้ Wire1 = I2C Port 1 แยกจากกล้อง) =====
-#define I2C_SDA_PIN      14
+// ===== 3. พินเซนเซอร์แสง BH1750FVI (Software Open-Drain I2C ไม่แย่ง Interrupt กล้อง) =====
+#define I2C_SDA_PIN      14   // หากไม่พบอุปกรณ์ให้ลองสลับสาย 14 <-> 13 หรือย้ายไป 32 / 33
 #define I2C_SCL_PIN      13
-#define BH1750_ADDR      0x23
+uint8_t bh1750Addr       = 0x23;
 
 // ตั้งรอบเวลาส่งข้อมูล
 const unsigned long TELEMETRY_INTERVAL_MS = 15000;   // ส่งค่าแสง + สถานะ AI ทุก 15 วินาที
@@ -69,26 +68,115 @@ TfLiteTensor *chiliInput                   = nullptr;
 TfLiteTensor *chiliOutput                  = nullptr;
 uint8_t *chiliTensorArena                  = nullptr;
 
-// ===== Low-level I2C Driver สำหรับ BH1750FVI (Wire1) =====
-bool initBH1750() {
-  Wire1.begin(I2C_SDA_PIN, I2C_SCL_PIN, 100000);
-  Wire1.beginTransmission(BH1750_ADDR);
-  Wire1.write(0x01); // Power On
-  if (Wire1.endTransmission() != 0) return false;
+// ===== Software Open-Drain I2C สำหรับ BH1750FVI =====
+void bbI2cDelay() { delayMicroseconds(5); } // ~100 kHz
+void bbSdaHigh()  { pinMode(I2C_SDA_PIN, INPUT_PULLUP); }
+void bbSdaLow()   { pinMode(I2C_SDA_PIN, OUTPUT); digitalWrite(I2C_SDA_PIN, LOW); }
+void bbSclHigh()  { pinMode(I2C_SCL_PIN, INPUT_PULLUP); }
+void bbSclLow()   { pinMode(I2C_SCL_PIN, OUTPUT); digitalWrite(I2C_SCL_PIN, LOW); }
 
+void bbI2cStart() {
+  bbSdaHigh(); bbSclHigh(); bbI2cDelay();
+  bbSdaLow();  bbI2cDelay();
+  bbSclLow();  bbI2cDelay();
+}
+
+void bbI2cStop() {
+  bbSdaLow();  bbI2cDelay();
+  bbSclHigh(); bbI2cDelay();
+  bbSdaHigh(); bbI2cDelay();
+}
+
+bool bbI2cWriteByte(uint8_t data) {
+  for (uint8_t mask = 0x80; mask != 0; mask >>= 1) {
+    if (data & mask) bbSdaHigh();
+    else bbSdaLow();
+    bbI2cDelay();
+    bbSclHigh(); bbI2cDelay();
+    bbSclLow();  bbI2cDelay();
+  }
+  bbSdaHigh(); bbI2cDelay();
+  bbSclHigh(); bbI2cDelay();
+  bool ack = (digitalRead(I2C_SDA_PIN) == LOW);
+  bbSclLow();  bbI2cDelay();
+  return ack;
+}
+
+uint8_t bbI2cReadByte(bool ack) {
+  uint8_t data = 0;
+  bbSdaHigh();
+  for (uint8_t i = 0; i < 8; i++) {
+    data <<= 1;
+    bbI2cDelay();
+    bbSclHigh(); bbI2cDelay();
+    if (digitalRead(I2C_SDA_PIN) == HIGH) data |= 1;
+    bbSclLow();
+  }
+  if (ack) bbSdaLow();
+  else bbSdaHigh();
+  bbI2cDelay();
+  bbSclHigh(); bbI2cDelay();
+  bbSclLow();  bbI2cDelay();
+  bbSdaHigh();
+  return data;
+}
+
+bool bh1750WriteCmd(uint8_t addr, uint8_t cmd) {
+  bbI2cStart();
+  bool ok = bbI2cWriteByte((addr << 1) | 0) && bbI2cWriteByte(cmd);
+  bbI2cStop();
+  return ok;
+}
+
+bool initBH1750() {
+  bbSdaHigh();
+  bbSclHigh();
   delay(10);
-  Wire1.beginTransmission(BH1750_ADDR);
-  Wire1.write(0x10); // Continuous High-Res Mode (1 lx)
-  return (Wire1.endTransmission() == 0);
+
+  const uint8_t candidates[2] = {0x23, 0x5C};
+  uint8_t foundAddr = 0;
+  for (uint8_t addr : candidates) {
+    bbI2cStart();
+    bool ack = bbI2cWriteByte((addr << 1) | 0);
+    bbI2cStop();
+    if (ack) {
+      Serial.printf("[I2C-SW] พบ BH1750 ที่ Address: 0x%02X\n", addr);
+      foundAddr = addr;
+      break;
+    }
+  }
+
+  if (foundAddr == 0) return false;
+  bh1750Addr = foundAddr;
+
+  if (!bh1750WriteCmd(bh1750Addr, 0x01)) return false; // Power On
+  delay(10);
+  bh1750WriteCmd(bh1750Addr, 0x07);                    // Reset Data Register
+  delay(10);
+  if (!bh1750WriteCmd(bh1750Addr, 0x10)) return false; // Continuous High-Res Mode (1 lx)
+
+  delay(180); // รอเซนเซอร์แปลงค่าแสงรอบแรก
+  return true;
 }
 
 float readBH1750Lux() {
-  if (!hasBH1750) return -1.0f;
-  if (Wire1.requestFrom((uint8_t)BH1750_ADDR, (uint8_t)2) == 2) {
-    uint16_t raw = ((uint16_t)Wire1.read() << 8) | Wire1.read();
-    return raw / 1.2f;
+  if (!hasBH1750) {
+    hasBH1750 = initBH1750();
+    if (!hasBH1750) return -1.0f;
   }
-  return -1.0f;
+
+  bbI2cStart();
+  if (!bbI2cWriteByte((bh1750Addr << 1) | 1)) {
+    bbI2cStop();
+    hasBH1750 = false;
+    return -1.0f;
+  }
+  uint8_t msb = bbI2cReadByte(true);
+  uint8_t lsb = bbI2cReadByte(false);
+  bbI2cStop();
+
+  uint16_t raw = ((uint16_t)msb << 8) | lsb;
+  return raw / 1.2f;
 }
 
 // ===== ESP-NOW Callbacks =====
@@ -138,10 +226,10 @@ uint8_t detectRouterChannel(const char* ssid) {
 }
 
 bool initCamera() {
-  camera_config_t config = {}; // ล้างค่าขยะใน Struct ทั้งหมดก่อนใช้งาน
+  camera_config_t config = {};
   config.ledc_channel  = LEDC_CHANNEL_0;
   config.ledc_timer    = LEDC_TIMER_0;
-  config.sccb_i2c_port = 0;    // ล็อกกล้องให้ใช้ I2C Port 0 (แยกจาก Wire1 ที่ใช้ Port 1)
+  config.sccb_i2c_port = 0;
 
   config.pin_d0 = Y2_GPIO_NUM; config.pin_d1 = Y3_GPIO_NUM;
   config.pin_d2 = Y4_GPIO_NUM; config.pin_d3 = Y5_GPIO_NUM;
@@ -156,7 +244,7 @@ bool initCamera() {
   config.grab_mode    = CAMERA_GRAB_LATEST;
 
   if (psramFound()) {
-    config.frame_size   = FRAMESIZE_QVGA; // 320x240 ส่งผ่าน ESP-NOW เร็วและเสถียร (~8-15 KB)
+    config.frame_size   = FRAMESIZE_QVGA;
     config.jpeg_quality = 14;
     config.fb_count     = 2;
     config.fb_location  = CAMERA_FB_IN_PSRAM;
@@ -197,7 +285,6 @@ bool initChiliClassifier() {
     return false;
   }
 
-  // ลงทะเบียน Operator มาตรฐานของ MobileNet Quantized ให้ครบ
   static tflite::MicroMutableOpResolver<12> resolver;
   if (resolver.AddConv2D() != kTfLiteOk ||
       resolver.AddDepthwiseConv2D() != kTfLiteOk ||
@@ -217,7 +304,6 @@ bool initChiliClassifier() {
     return false;
   }
 
-  // ใช้ Constructor 5 พารามิเตอร์ตาม API ของ TensorFlowLite_ESP32@^1.0.0
   static tflite::MicroErrorReporter micro_error_reporter;
   static tflite::MicroInterpreter interpreter(
     model, resolver, chiliTensorArena, CHILI_TENSOR_ARENA_SIZE, &micro_error_reporter);
@@ -255,7 +341,6 @@ bool predictChiliDisease(const uint8_t *rgb, size_t sourceWidth, size_t sourceHe
     return false;
   }
 
-  // ตรวจสอบช่วง Input ของโมเดล: zero_point == -128 คือ [0, 1], zero_point == 0 คือ [-1, 1]
   const bool zeroToOneRange = (chiliInput->params.zero_point <= -64);
 
   for (size_t y = 0; y < CHILI_INPUT_HEIGHT; y++) {
@@ -302,7 +387,6 @@ bool predictChiliDisease(const uint8_t *rgb, size_t sourceWidth, size_t sourceHe
   return true;
 }
 
-// Keep the existing heuristic unchanged for watering telemetry.
 void analyzeLeafHealth(const uint8_t *rgbBuf, size_t width, size_t height,
                        uint8_t &statusOut, float &confOut) {
   const size_t rgbLen = width * height * 3;
