@@ -7,11 +7,7 @@
 #define HEADER_TELEMETRY     0x01
 #define HEADER_IMG_CHUNK     0x02
 #define HEADER_CMD_SNAP      0x03
-<<<<<<< HEAD
-#define HEADER_DISEASE_RESULT 0x04
-=======
 #define HEADER_NODE2_DATA    0x04
->>>>>>> db8be22 (sprint sensor node)
 #define CHUNK_DATA_SIZE      230  // ขนาดข้อมูลภาพต่อแพ็กเกจ (< 250 bytes ตามข้อจำกัด ESP-NOW)
 #define DISEASE_CLASS_COUNT  6
 
