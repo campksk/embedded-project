@@ -60,6 +60,9 @@ bool hasDS18B20 = false;
 float node1Lux           = -1.0f;
 uint8_t node1PlantStatus = PLANT_HEALTHY;
 float node1AiConf        = 0.0f;
+uint16_t node1DiseaseImageId = 0;
+uint8_t node1DiseaseClass = 0;
+float node1DiseaseConfidence = 0.0f;
 unsigned long lastNode1Seen = 0;
 // บัฟเฟอร์ประกอบไฟล์ภาพ JPEG จาก Node 1 (สูงสุด 64 KB)
 #define MAX_IMAGE_SIZE 65536
@@ -79,6 +82,18 @@ unsigned long lastWateredTime    = 0;
 unsigned long lastPublishTime    = 0;
 
 void IRAM_ATTR onFlowPulse() { flowPulseCount++; }
+
+const char *diseaseClassName(uint8_t classIndex) {
+  static const char *const names[DISEASE_CLASS_COUNT] = {
+    "Nutrition_Deficiency",
+    "Powdery_Mildew",
+    "Bacterial_Spot",
+    "Cercospora_Leaf_Spot",
+    "Curl_Virus",
+    "Healthy_Leaf"
+  };
+  return classIndex < DISEASE_CLASS_COUNT ? names[classIndex] : "Unknown";
+}
 
 // Phase 3: snapshot the ISR counter without resetting it.
 void updateFlowMeter(uint32_t now) {
@@ -131,6 +146,16 @@ void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
     node1PlantStatus = pkt.plant_status;
     node1AiConf      = pkt.ai_confidence;
     lastNode1Seen    = millis();
+  }
+  else if (data[0] == HEADER_DISEASE_RESULT && len == sizeof(DiseaseResultPacket)) {
+    DiseaseResultPacket pkt;
+    memcpy(&pkt, data, sizeof(pkt));
+    if (pkt.class_index < DISEASE_CLASS_COUNT &&
+        pkt.confidence >= 0.0f && pkt.confidence <= 1.0f) {
+      node1DiseaseImageId = pkt.image_id;
+      node1DiseaseClass = pkt.class_index;
+      node1DiseaseConfidence = pkt.confidence;
+    }
   }
   else if (data[0] == HEADER_IMG_CHUNK && len >= 10 && imgBuffer != nullptr) {
     ImageChunkPacket pkt;
@@ -311,6 +336,13 @@ void loop() {
     imageReadyToUpload = false;
     String msg = "🌿 **Smart Pot Report** (" + (pendingDiscordReason.length() ? pendingDiscordReason : "อัปเดตตามรอบเวลา") + ")" +
                  "\\n• แสง: " + String(node1Lux, 1) + " lx | สถานะใบ: " + String(node1PlantStatus);
+    if (node1DiseaseImageId == currentImgId &&
+        node1DiseaseClass < DISEASE_CLASS_COUNT) {
+      msg += "\n• AI disease: " + String(diseaseClassName(node1DiseaseClass)) +
+             " (" + String(node1DiseaseConfidence * 100.0f, 1) + "%)";
+    } else {
+      msg += "\n• AI disease: unavailable";
+    }
     sendDiscordWithImage(msg, imgBuffer, imgTotalBytes);
     pendingDiscordReason = "";
   }
