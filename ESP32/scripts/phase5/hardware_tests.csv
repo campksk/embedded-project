@@ -1,0 +1,10 @@
+test,expected,actual,result,evidence
+Dry run soil 30 and valid tank,DISARMED and preview 50 ml and pump OFF,,,
+Dry run soil 48 and valid tank,DISARMED and preview 0 ml and pump OFF,,,
+Normal cycle,Watering then soaking then new reading then idle at target,,,
+Low tank,Pump OFF and FAULT,,,
+Node2 loss,Pump OFF and FAULT after freshness limit,,,
+No flow,Stop and latch NO_FLOW under safe supervised simulation,,,
+Pump timeout,Stop within configured timeout under safe supervised simulation,,,
+Network loss,Local safety continues or fails safe if node data stale,,,
+Reboot,Relay safe OFF at boot and no unexpected activation,,,
