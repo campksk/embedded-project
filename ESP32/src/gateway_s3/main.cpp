@@ -155,15 +155,13 @@ void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
     node1AiConf      = pkt.ai_confidence;
     lastNode1Seen    = millis();
   }
-  else if (data[0] == HEADER_DISEASE_RESULT && len == sizeof(DiseaseResultPacket)) {
-    DiseaseResultPacket pkt;
+  else if (data[0] == HEADER_NODE2_DATA && len == sizeof(Node2TelemetryPacket)) {
+    Node2TelemetryPacket pkt;
     memcpy(&pkt, data, sizeof(pkt));
-    if (pkt.class_index < DISEASE_CLASS_COUNT &&
-        pkt.confidence >= 0.0f && pkt.confidence <= 1.0f) {
-      node1DiseaseImageId = pkt.image_id;
-      node1DiseaseClass = pkt.class_index;
-      node1DiseaseConfidence = pkt.confidence;
-    }
+    node2SoilRaw  = pkt.soil_raw;
+    node2SoilPct  = pkt.soil_pct;
+    node2TempC    = pkt.temp_c;
+    lastNode2Seen = millis();
   }
   else if (data[0] == HEADER_IMG_CHUNK && len >= 10 && imgBuffer != nullptr) {
     ImageChunkPacket pkt;

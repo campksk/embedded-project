@@ -178,6 +178,7 @@ bool initCamera() {
   return true;
 }
 
+<<<<<<< HEAD
 bool initChiliClassifier() {
   const tflite::Model *model = tflite::GetModel(chili_disease_model);
   if (model->version() != TFLITE_SCHEMA_VERSION) {
@@ -194,7 +195,6 @@ bool initChiliClassifier() {
   if (!chiliTensorArena) {
     Serial.println("[AI] Tensor arena allocation failed");
     return false;
-  }
 
   static tflite::MicroMutableOpResolver<5> resolver;
   if (resolver.AddConv2D() != kTfLiteOk ||
