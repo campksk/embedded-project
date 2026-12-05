@@ -5,10 +5,19 @@
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <Wire.h>
+#include <esp_heap_caps.h>
+#include <math.h>
+#include <TensorFlowLite_ESP32.h>
 #include "protocol.h"
+#include "tensorflow/lite/micro/micro_mutable_op_resolver.h"
+#include "tensorflow/lite/micro/all_ops_resolver.h"
+#include "tensorflow/lite/micro/micro_error_reporter.h"
+#include "tensorflow/lite/micro/micro_interpreter.h"
+#include "tensorflow/lite/schema/schema_generated.h"
+#include "model_data.h"
 
 // ===== 1. ตั้งค่า MAC Address ของ Gateway และชื่อ Wi-Fi เพื่อล็อก Channel =====
-uint8_t gatewayMAC[]   = {0x80, 0xB5, 0x4E, 0xC1, 0xB3, 0xF4}; // <-- แก้เป็น MAC ของ ESP32-S3
+uint8_t gatewayMAC[]   = {0x8C, 0x45, 0x98, 0x90, 0x62, 0xBC}; // <-- แก้เป็น MAC ของ ESP32-S3
 const char* targetSSID = "YOUR_WIFI_SSID";                     // <-- ชื่อ Wi-Fi 2.4GHz เดียวกับ Gateway
 const uint8_t fallbackChannel = 1;
 
@@ -50,6 +59,16 @@ volatile bool sendSuccess       = false;
 
 uint8_t lastPlantStatus         = PLANT_HEALTHY;
 float lastAiConfidence          = 0.90f;
+bool chiliClassifierReady       = false;
+
+constexpr size_t CHILI_INPUT_WIDTH = 96;
+constexpr size_t CHILI_INPUT_HEIGHT = 96;
+constexpr size_t CHILI_TENSOR_ARENA_SIZE = 512 * 1024;
+
+tflite::MicroInterpreter *chiliInterpreter = nullptr;
+TfLiteTensor *chiliInput = nullptr;
+TfLiteTensor *chiliOutput = nullptr;
+uint8_t *chiliTensorArena = nullptr;
 
 // ===== Low-level I2C Driver สำหรับ BH1750FVI =====
 bool initBH1750() {
@@ -156,53 +175,151 @@ bool initCamera() {
   return true;
 }
 
-// ===== On-Device Plant Health Analysis (วิเคราะห์สีใบจากภาพจริงใน PSRAM) =====
-void analyzeLeafHealth(camera_fb_t *fb, uint8_t &statusOut, float &confOut) {
-  // แปลง JPEG เป็น RGB888 ใน PSRAM เพื่อคำนวณสัดส่วนสีเขียว vs สีเหลือง/น้ำตาลของใบไม้
-  size_t rgbLen = fb->width * fb->height * 3;
-  uint8_t *rgbBuf = (uint8_t*)ps_malloc(rgbLen);
-  if (!rgbBuf) {
-    statusOut = PLANT_HEALTHY;
-    confOut   = 0.80f;
-    return;
+bool initChiliClassifier() {
+  const tflite::Model *model = tflite::GetModel(chili_disease_model);
+  if (model->version() != TFLITE_SCHEMA_VERSION) {
+    Serial.printf("[AI] Model schema %d is not supported (expected %d)\n",
+                  model->version(), TFLITE_SCHEMA_VERSION);
+    return false;
   }
 
-  if (fmt2rgb888(fb->buf, fb->len, PIXFORMAT_JPEG, rgbBuf)) {
-    uint32_t greenPixels = 0;
-    uint32_t yellowBrownPixels = 0;
+  if (!psramFound()) {
+    Serial.println("[AI] PSRAM is required for the TensorFlow Lite arena");
+    return false;
+  }
+  chiliTensorArena = (uint8_t*)heap_caps_aligned_alloc(
+    16, CHILI_TENSOR_ARENA_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!chiliTensorArena) {
+    Serial.println("[AI] Tensor arena allocation failed");
+    return false;
+  }
 
-    // สุ่มตรวจทุกๆ 4 พิกเซลเพื่อความเร็ว (< 15 ms)
-    for (size_t i = 0; i < rgbLen; i += 12) {
-      uint8_t r = rgbBuf[i];
-      uint8_t g = rgbBuf[i + 1];
-      uint8_t b = rgbBuf[i + 2];
+  static tflite::MicroMutableOpResolver<5> resolver;
+  if (resolver.AddConv2D() != kTfLiteOk ||
+      resolver.AddDepthwiseConv2D() != kTfLiteOk ||
+      resolver.AddLogistic() != kTfLiteOk ||
+      resolver.AddFullyConnected() != kTfLiteOk ||
+      resolver.AddSoftmax() != kTfLiteOk) {
+    Serial.println("[AI] Failed to register model operators");
+    free(chiliTensorArena);
+    chiliTensorArena = nullptr;
+    return false;
+  }
 
-      if (g > r + 15 && g > b + 15 && g > 45) {
-        greenPixels++;
-      } else if (r > 90 && g > 70 && b < 65 && abs((int)r - (int)g) < 45) {
-        yellowBrownPixels++;
+  static tflite::MicroInterpreter interpreter(
+    model, resolver, chiliTensorArena, CHILI_TENSOR_ARENA_SIZE,
+    nullptr, nullptr, nullptr);
+  chiliInterpreter = &interpreter;
+  if (chiliInterpreter->AllocateTensors() != kTfLiteOk) {
+    Serial.println("[AI] AllocateTensors failed; increase the tensor arena if needed");
+    return false;
+  }
+
+  chiliInput = chiliInterpreter->input(0);
+  chiliOutput = chiliInterpreter->output(0);
+  if (!chiliInput || !chiliOutput ||
+      chiliInput->type != kTfLiteInt8 || chiliInput->dims->size != 4 ||
+      chiliInput->dims->data[1] != CHILI_INPUT_HEIGHT ||
+      chiliInput->dims->data[2] != CHILI_INPUT_WIDTH ||
+      chiliInput->dims->data[3] != 3 || chiliInput->params.scale <= 0.0f ||
+      chiliOutput->type != kTfLiteInt8 || chiliOutput->dims->size != 2 ||
+      chiliOutput->dims->data[1] != DISEASE_CLASS_COUNT ||
+      chiliOutput->params.scale <= 0.0f) {
+    Serial.println("[AI] Model tensor shape or quantization is incompatible");
+    return false;
+  }
+
+  Serial.printf("[AI] TFLite model ready: %ux%u RGB, %u classes\n",
+                CHILI_INPUT_WIDTH, CHILI_INPUT_HEIGHT, DISEASE_CLASS_COUNT);
+  return true;
+}
+
+bool predictChiliDisease(const uint8_t *rgb, size_t sourceWidth, size_t sourceHeight,
+                         uint8_t &classOut, float &confidenceOut) {
+  if (!chiliInterpreter || !chiliInput || !chiliOutput || !rgb ||
+      sourceWidth == 0 || sourceHeight == 0) {
+    return false;
+  }
+
+  for (size_t y = 0; y < CHILI_INPUT_HEIGHT; y++) {
+    const size_t sourceY = y * sourceHeight / CHILI_INPUT_HEIGHT;
+    for (size_t x = 0; x < CHILI_INPUT_WIDTH; x++) {
+      const size_t sourceX = x * sourceWidth / CHILI_INPUT_WIDTH;
+      const size_t sourceIndex = (sourceY * sourceWidth + sourceX) * 3;
+      const size_t inputIndex = (y * CHILI_INPUT_WIDTH + x) * 3;
+      for (size_t channel = 0; channel < 3; channel++) {
+        const float normalized = static_cast<float>(rgb[sourceIndex + channel]) / 255.0f;
+        int32_t quantized = lroundf(normalized / chiliInput->params.scale) +
+                            chiliInput->params.zero_point;
+        quantized = constrain(quantized, -128, 127);
+        chiliInput->data.int8[inputIndex + channel] = static_cast<int8_t>(quantized);
       }
     }
+  }
 
-    uint32_t leafTotal = greenPixels + yellowBrownPixels;
-    if (leafTotal > 50) {
-      float stressRatio = (float)yellowBrownPixels / (float)leafTotal;
-      if (stressRatio > 0.45f) {
-        statusOut = PLANT_ABNORMAL;
-        confOut   = min(0.98f, 0.65f + stressRatio * 0.5f);
-      } else if (stressRatio > 0.25f) {
-        statusOut = PLANT_DRY_STRESS;
-        confOut   = min(0.95f, 0.60f + stressRatio * 0.6f);
-      } else {
-        statusOut = PLANT_HEALTHY;
-        confOut   = min(0.99f, 0.75f + (1.0f - stressRatio) * 0.2f);
-      }
+  if (chiliInterpreter->Invoke() != kTfLiteOk) {
+    Serial.println("[AI] Model inference failed");
+    return false;
+  }
+
+  uint8_t bestClass = 0;
+  float bestConfidence = -1.0f;
+  for (uint8_t i = 0; i < DISEASE_CLASS_COUNT; i++) {
+    const float confidence =
+      (chiliOutput->data.int8[i] - chiliOutput->params.zero_point) *
+      chiliOutput->params.scale;
+    if (confidence > bestConfidence) {
+      bestConfidence = confidence;
+      bestClass = i;
+    }
+  }
+  if (bestConfidence < 0.0f || bestConfidence > 1.0f) {
+    Serial.println("[AI] Model returned an invalid confidence");
+    return false;
+  }
+
+  classOut = bestClass;
+  confidenceOut = bestConfidence;
+  return true;
+}
+
+// Keep the existing heuristic unchanged for watering telemetry.
+void analyzeLeafHealth(const uint8_t *rgbBuf, size_t width, size_t height,
+                       uint8_t &statusOut, float &confOut) {
+  const size_t rgbLen = width * height * 3;
+  uint32_t greenPixels = 0;
+  uint32_t yellowBrownPixels = 0;
+
+  // Sample every fourth pixel to keep the existing heuristic inexpensive.
+  for (size_t i = 0; i < rgbLen; i += 12) {
+    uint8_t r = rgbBuf[i];
+    uint8_t g = rgbBuf[i + 1];
+    uint8_t b = rgbBuf[i + 2];
+
+    if (g > r + 15 && g > b + 15 && g > 45) {
+      greenPixels++;
+    } else if (r > 90 && g > 70 && b < 65 && abs((int)r - (int)g) < 45) {
+      yellowBrownPixels++;
+    }
+  }
+
+  uint32_t leafTotal = greenPixels + yellowBrownPixels;
+  if (leafTotal > 50) {
+    float stressRatio = (float)yellowBrownPixels / (float)leafTotal;
+    if (stressRatio > 0.45f) {
+      statusOut = PLANT_ABNORMAL;
+      confOut   = min(0.98f, 0.65f + stressRatio * 0.5f);
+    } else if (stressRatio > 0.25f) {
+      statusOut = PLANT_DRY_STRESS;
+      confOut   = min(0.95f, 0.60f + stressRatio * 0.6f);
     } else {
       statusOut = PLANT_HEALTHY;
-      confOut   = 0.75f;
+      confOut   = min(0.99f, 0.75f + (1.0f - stressRatio) * 0.2f);
     }
+  } else {
+    statusOut = PLANT_HEALTHY;
+    confOut   = 0.75f;
   }
-  free(rgbBuf);
 }
 
 void sendTelemetry() {
@@ -226,9 +343,46 @@ void captureAndSendImage() {
   camera_fb_t *fb = esp_camera_fb_get();
   if (!fb) return;
 
-  analyzeLeafHealth(fb, lastPlantStatus, lastAiConfidence);
-
   currentImageId++;
+  uint8_t predictedClass = 0;
+  float predictionConfidence = 0.0f;
+  bool hasPrediction = false;
+  const size_t rgbLen = (size_t)fb->width * fb->height * 3;
+  uint8_t *rgbBuf = (uint8_t*)ps_malloc(rgbLen);
+  if (!rgbBuf) {
+    Serial.println("[AI] RGB image allocation failed");
+    lastPlantStatus = PLANT_HEALTHY;
+    lastAiConfidence = 0.80f;
+  } else if (!fmt2rgb888(fb->buf, fb->len, PIXFORMAT_JPEG, rgbBuf)) {
+    Serial.println("[AI] JPEG-to-RGB conversion failed");
+    lastPlantStatus = PLANT_HEALTHY;
+    lastAiConfidence = 0.75f;
+  } else {
+    analyzeLeafHealth(rgbBuf, fb->width, fb->height, lastPlantStatus, lastAiConfidence);
+    if (chiliClassifierReady) {
+      hasPrediction = predictChiliDisease(
+        rgbBuf, fb->width, fb->height, predictedClass, predictionConfidence);
+    }
+    if (chiliClassifierReady && !hasPrediction) {
+      Serial.println("[AI] Classification unavailable for this image");
+    }
+  }
+  free(rgbBuf);
+
+  if (hasPrediction) {
+    DiseaseResultPacket result;
+    result.header = HEADER_DISEASE_RESULT;
+    result.image_id = currentImageId;
+    result.class_index = predictedClass;
+    result.confidence = predictionConfidence;
+    if (sendPacketReliable((uint8_t*)&result, sizeof(result))) {
+      Serial.printf("[AI] Image #%u class %u (%.1f%%)\n", currentImageId,
+                    predictedClass, predictionConfidence * 100.0f);
+    } else {
+      Serial.println("[AI] Failed to send classification result");
+    }
+  }
+
   uint16_t totalChunks = (fb->len + CHUNK_DATA_SIZE - 1) / CHUNK_DATA_SIZE;
   Serial.printf("[NODE 1] Sending Image #%u (%u bytes, %u chunks)...\n",
                 currentImageId, fb->len, totalChunks);
@@ -263,6 +417,10 @@ void setup() {
     Serial.println("[ERR] Camera init failed, restarting...");
     delay(2000);
     ESP.restart();
+  }
+  chiliClassifierReady = initChiliClassifier();
+  if (!chiliClassifierReady) {
+    Serial.println("[AI] Classifier disabled; camera image transfer remains enabled");
   }
   initBH1750();
 

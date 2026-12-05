@@ -5,7 +5,9 @@
 #define HEADER_TELEMETRY     0x01
 #define HEADER_IMG_CHUNK     0x02
 #define HEADER_CMD_SNAP      0x03
+#define HEADER_DISEASE_RESULT 0x04
 #define CHUNK_DATA_SIZE      230  // ขนาดข้อมูลภาพต่อแพ็กเกจ (< 250 bytes ตามข้อจำกัด ESP-NOW)
+#define DISEASE_CLASS_COUNT  6
 
 // สถานะสุขภาพพืชจากการวิเคราะห์ภาพบน Node 1
 enum PlantHealthCode : uint8_t {
@@ -38,4 +40,11 @@ typedef struct {
   uint8_t  header;        // 0x03 (Gateway สั่งถ่ายภาพทันที)
   uint8_t  command;       // 1 = Capture Now
 } CommandPacket;
+
+typedef struct {
+  uint8_t  header;        // 0x04 (camera-node model result)
+  uint16_t image_id;
+  uint8_t  class_index;
+  float    confidence;
+} DiseaseResultPacket;
 #pragma pack(pop)
