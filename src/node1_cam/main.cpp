@@ -1,0 +1,304 @@
+#include <Arduino.h>
+#include "esp_camera.h"
+#include "img_converters.h"
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <Wire.h>
+#include "protocol.h"
+
+// ===== 1. ตั้งค่า MAC Address ของ Gateway และชื่อ Wi-Fi เพื่อล็อก Channel =====
+uint8_t gatewayMAC[]   = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}; // <-- แก้เป็น MAC ของ ESP32-S3
+const char* targetSSID = "YOUR_WIFI_SSID";                     // <-- ชื่อ Wi-Fi 2.4GHz เดียวกับ Gateway
+const uint8_t fallbackChannel = 1;
+
+// ===== 2. พินกล้อง OV3660 =====
+#define PWDN_GPIO_NUM    -1
+#define RESET_GPIO_NUM   -1
+#define XCLK_GPIO_NUM    21
+#define SIOD_GPIO_NUM    26
+#define SIOC_GPIO_NUM    27
+#define Y9_GPIO_NUM      35
+#define Y8_GPIO_NUM      34
+#define Y7_GPIO_NUM      39
+#define Y6_GPIO_NUM      36
+#define Y5_GPIO_NUM      19
+#define Y4_GPIO_NUM      18
+#define Y3_GPIO_NUM       5
+#define Y2_GPIO_NUM       4
+#define VSYNC_GPIO_NUM   25
+#define HREF_GPIO_NUM    23
+#define PCLK_GPIO_NUM    22
+
+// ===== 3. พินเซนเซอร์แสง BH1750FVI (I2C Bus 1) =====
+#define I2C_SDA_PIN      14
+#define I2C_SCL_PIN      15
+#define BH1750_ADDR      0x23
+
+TwoWire I2C_Light = TwoWire(1);
+
+// ตั้งรอบเวลาส่งข้อมูล
+const unsigned long TELEMETRY_INTERVAL_MS = 15000;   // ส่งค่าแสงทุก 15 วินาที
+const unsigned long PHOTO_INTERVAL_MS     = 1800000; // ส่งภาพอัตโนมัติทุก 30 นาที (หรือเมื่อ Gateway สั่ง)
+
+unsigned long lastTelemetryTime = 0;
+unsigned long lastPhotoTime     = 0;
+uint16_t currentImageId         = 0;
+volatile bool triggerSnapNow    = false;
+volatile bool sendDone          = false;
+volatile bool sendSuccess       = false;
+
+uint8_t lastPlantStatus         = PLANT_HEALTHY;
+float lastAiConfidence          = 0.90f;
+
+// ===== Low-level I2C Driver สำหรับ BH1750FVI =====
+bool initBH1750() {
+  I2C_Light.begin(I2C_SDA_PIN, I2C_SCL_PIN, 100000);
+  I2C_Light.beginTransmission(BH1750_ADDR);
+  I2C_Light.write(0x01); // Power On
+  if (I2C_Light.endTransmission() != 0) return false;
+  delay(10);
+  I2C_Light.beginTransmission(BH1750_ADDR);
+  I2C_Light.write(0x10); // Continuous High-Res Mode (1 lx)
+  return (I2C_Light.endTransmission() == 0);
+}
+
+float readBH1750Lux() {
+  I2C_Light.requestFrom(BH1750_ADDR, 2);
+  if (I2C_Light.available() == 2) {
+    uint16_t raw = ((uint16_t)I2C_Light.read() << 8) | I2C_Light.read();
+    return raw / 1.2f;
+  }
+  return -1.0f;
+}
+
+// ===== ESP-NOW Callbacks =====
+#if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 1, 0)
+void onDataSent(const wifi_tx_info_t *info, esp_now_send_status_t status) {
+  sendSuccess = (status == ESP_NOW_SEND_SUCCESS);
+  sendDone = true;
+}
+void onDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  if (len >= 1 && data[0] == HEADER_CMD_SNAP) triggerSnapNow = true;
+}
+#else
+void onDataSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
+  sendSuccess = (status == ESP_NOW_SEND_SUCCESS);
+  sendDone = true;
+}
+void onDataRecv(const uint8_t *mac_addr, const uint8_t *data, int len) {
+  if (len >= 1 && data[0] == HEADER_CMD_SNAP) triggerSnapNow = true;
+}
+#endif
+
+bool sendPacketReliable(const uint8_t *payload, size_t len, int retries = 3) {
+  for (int i = 0; i < retries; i++) {
+    sendDone = false;
+    sendSuccess = false;
+    if (esp_now_send(gatewayMAC, payload, len) == ESP_OK) {
+      unsigned long t0 = millis();
+      while (!sendDone && (millis() - t0 < 50)) delay(1);
+      if (sendDone && sendSuccess) return true;
+    }
+    delay(4);
+  }
+  return false;
+}
+
+uint8_t detectRouterChannel(const char* ssid) {
+  int n = WiFi.scanNetworks();
+  for (int i = 0; i < n; i++) {
+    if (WiFi.SSID(i) == ssid) {
+      uint8_t ch = WiFi.channel(i);
+      WiFi.scanDelete();
+      return ch;
+    }
+  }
+  WiFi.scanDelete();
+  return fallbackChannel;
+}
+
+bool initCamera() {
+  camera_config_t config;
+  config.ledc_channel = LEDC_CHANNEL_0;
+  config.ledc_timer   = LEDC_TIMER_0;
+  config.pin_d0 = Y2_GPIO_NUM; config.pin_d1 = Y3_GPIO_NUM;
+  config.pin_d2 = Y4_GPIO_NUM; config.pin_d3 = Y5_GPIO_NUM;
+  config.pin_d4 = Y6_GPIO_NUM; config.pin_d5 = Y7_GPIO_NUM;
+  config.pin_d6 = Y8_GPIO_NUM; config.pin_d7 = Y9_GPIO_NUM;
+  config.pin_xclk  = XCLK_GPIO_NUM;  config.pin_pclk  = PCLK_GPIO_NUM;
+  config.pin_vsync = VSYNC_GPIO_NUM; config.pin_href  = HREF_GPIO_NUM;
+  config.pin_sccb_sda = SIOD_GPIO_NUM; config.pin_sccb_scl = SIOC_GPIO_NUM;
+  config.pin_pwdn  = PWDN_GPIO_NUM;  config.pin_reset = RESET_GPIO_NUM;
+  config.xclk_freq_hz = 20000000;
+  config.pixel_format = PIXFORMAT_JPEG;
+  config.grab_mode    = CAMERA_GRAB_LATEST;
+
+  if (psramFound()) {
+    config.frame_size   = FRAMESIZE_QVGA; // 320x240 ส่งผ่าน ESP-NOW เร็วและเสถียร (~8-15 KB)
+    config.jpeg_quality = 14;
+    config.fb_count     = 2;
+    config.fb_location  = CAMERA_FB_IN_PSRAM;
+  } else {
+    config.frame_size   = FRAMESIZE_QQVGA;
+    config.jpeg_quality = 16;
+    config.fb_count     = 1;
+    config.fb_location  = CAMERA_FB_IN_DRAM;
+  }
+
+  if (esp_camera_init(&config) != ESP_OK) return false;
+  sensor_t *s = esp_camera_sensor_get();
+  if (s->id.PID == OV3660_PID) {
+    s->set_vflip(s, 1);
+    s->set_brightness(s, 1);
+    s->set_saturation(s, -2);
+  }
+  return true;
+}
+
+// ===== On-Device Plant Health Analysis (วิเคราะห์สีใบจากภาพจริงใน PSRAM) =====
+void analyzeLeafHealth(camera_fb_t *fb, uint8_t &statusOut, float &confOut) {
+  // แปลง JPEG เป็น RGB888 ใน PSRAM เพื่อคำนวณสัดส่วนสีเขียว vs สีเหลือง/น้ำตาลของใบไม้
+  size_t rgbLen = fb->width * fb->height * 3;
+  uint8_t *rgbBuf = (uint8_t*)ps_malloc(rgbLen);
+  if (!rgbBuf) {
+    statusOut = PLANT_HEALTHY;
+    confOut   = 0.80f;
+    return;
+  }
+
+  if (fmt2rgb888(fb->buf, fb->len, PIXFORMAT_JPEG, rgbBuf)) {
+    uint32_t greenPixels = 0;
+    uint32_t yellowBrownPixels = 0;
+
+    // สุ่มตรวจทุกๆ 4 พิกเซลเพื่อความเร็ว (< 15 ms)
+    for (size_t i = 0; i < rgbLen; i += 12) {
+      uint8_t r = rgbBuf[i];
+      uint8_t g = rgbBuf[i + 1];
+      uint8_t b = rgbBuf[i + 2];
+
+      if (g > r + 15 && g > b + 15 && g > 45) {
+        greenPixels++;
+      } else if (r > 90 && g > 70 && b < 65 && abs((int)r - (int)g) < 45) {
+        yellowBrownPixels++;
+      }
+    }
+
+    uint32_t leafTotal = greenPixels + yellowBrownPixels;
+    if (leafTotal > 50) {
+      float stressRatio = (float)yellowBrownPixels / (float)leafTotal;
+      if (stressRatio > 0.45f) {
+        statusOut = PLANT_ABNORMAL;
+        confOut   = min(0.98f, 0.65f + stressRatio * 0.5f);
+      } else if (stressRatio > 0.25f) {
+        statusOut = PLANT_DRY_STRESS;
+        confOut   = min(0.95f, 0.60f + stressRatio * 0.6f);
+      } else {
+        statusOut = PLANT_HEALTHY;
+        confOut   = min(0.99f, 0.75f + (1.0f - stressRatio) * 0.2f);
+      }
+    } else {
+      statusOut = PLANT_HEALTHY;
+      confOut   = 0.75f;
+    }
+  }
+  free(rgbBuf);
+}
+
+void sendTelemetry() {
+  TelemetryPacket pkt;
+  pkt.header        = HEADER_TELEMETRY;
+  pkt.node_id       = NODE_ID_VISION;
+  pkt.lux           = readBH1750Lux();
+  pkt.plant_status  = lastPlantStatus;
+  pkt.ai_confidence = lastAiConfidence;
+  pkt.uptime_sec    = millis() / 1000;
+
+  bool ok = sendPacketReliable((uint8_t*)&pkt, sizeof(pkt));
+  Serial.printf("[NODE 1] Lux: %.1f lx | AI Status: %u (%.0f%%) | TX: %s\n",
+                pkt.lux, pkt.plant_status, pkt.ai_confidence * 100.0f, ok ? "OK" : "FAIL");
+}
+
+void captureAndSendImage() {
+  camera_fb_t *stale = esp_camera_fb_get();
+  if (stale) esp_camera_fb_return(stale);
+
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb) return;
+
+  analyzeLeafHealth(fb, lastPlantStatus, lastAiConfidence);
+
+  currentImageId++;
+  uint16_t totalChunks = (fb->len + CHUNK_DATA_SIZE - 1) / CHUNK_DATA_SIZE;
+  Serial.printf("[NODE 1] Sending Image #%u (%u bytes, %u chunks)...\n",
+                currentImageId, fb->len, totalChunks);
+
+  ImageChunkPacket chunkPkt;
+  chunkPkt.header       = HEADER_IMG_CHUNK;
+  chunkPkt.node_id      = NODE_ID_VISION;
+  chunkPkt.image_id     = currentImageId;
+  chunkPkt.total_chunks = totalChunks;
+
+  for (uint16_t i = 0; i < totalChunks; i++) {
+    size_t offset = (size_t)i * CHUNK_DATA_SIZE;
+    uint16_t copyLen = min((size_t)CHUNK_DATA_SIZE, fb->len - offset);
+    chunkPkt.chunk_index = i;
+    chunkPkt.payload_len = copyLen;
+    memcpy(chunkPkt.data, fb->buf + offset, copyLen);
+
+    if (!sendPacketReliable((uint8_t*)&chunkPkt, sizeof(ImageChunkPacket) - CHUNK_DATA_SIZE + copyLen)) {
+      Serial.printf("[NODE 1] Chunk %u failed, aborting image\n", i);
+      break;
+    }
+  }
+  esp_camera_fb_return(fb);
+  sendTelemetry();
+}
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println("\n=== Smart Pot: Node 1 (Production) ===");
+
+  if (!initCamera()) {
+    Serial.println("[ERR] Camera init failed, restarting...");
+    delay(2000);
+    ESP.restart();
+  }
+  initBH1750();
+
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  uint8_t ch = detectRouterChannel(targetSSID);
+  esp_wifi_set_promiscuous(true);
+  esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+  esp_wifi_set_promiscuous(false);
+  Serial.printf("[WIFI] Node 1 MAC: %s | Channel: %u\n", WiFi.macAddress().c_str(), ch);
+
+  if (esp_now_init() != ESP_OK) return;
+  esp_now_register_send_cb(onDataSent);
+  esp_now_register_recv_cb(onDataRecv);
+
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, gatewayMAC, 6);
+  peer.channel = 0;
+  peer.encrypt = false;
+  esp_now_add_peer(&peer);
+
+  captureAndSendImage();
+  lastTelemetryTime = millis();
+  lastPhotoTime     = millis();
+}
+
+void loop() {
+  unsigned long now = millis();
+  if (triggerSnapNow || (now - lastPhotoTime >= PHOTO_INTERVAL_MS)) {
+    triggerSnapNow = false;
+    lastPhotoTime = now;
+    lastTelemetryTime = now;
+    captureAndSendImage();
+  } else if (now - lastTelemetryTime >= TELEMETRY_INTERVAL_MS) {
+    lastTelemetryTime = now;
+    sendTelemetry();
+  }
+  delay(20);
+}

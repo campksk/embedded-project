@@ -1,0 +1,356 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <esp_now.h>
+#include <Wire.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <Adafruit_VL53L0X.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include "protocol.h"
+
+// ===== 1. ตั้งค่า WiFi, MQTT และ Discord Webhook =====
+const char* WIFI_SSID       = "YOUR_WIFI_SSID";
+const char* WIFI_PASS       = "YOUR_WIFI_PASSWORD";
+
+const char* MQTT_BROKER     = "broker.hivemq.com"; // หรือ Broker ของคุณ (เช่น EMQX / HiveMQ Cloud)
+const int   MQTT_PORT       = 1883;
+const char* MQTT_TOPIC_DATA = "smartpot/cedt/gateway/telemetry";
+const char* MQTT_TOPIC_CMD  = "smartpot/cedt/gateway/cmd";
+
+// ใส่ URL ของ Discord Webhook (รูปแบบ https://discord.com/api/webhooks/...)
+const char* DISCORD_WEBHOOK_URL = "YOUR_DISCORD_WEBHOOK_URL";
+
+// MAC Address ของ Node 1 (ESP32-WROVER-CAM) สำหรับส่งคำสั่งถ่ายภาพด่วน
+uint8_t node1MAC[] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+
+// ===== 2. พินอุปกรณ์บน ESP32-S3 =====
+#define PIN_SOIL_ADC      4
+#define PIN_TEMP_1WIRE    5
+#define PIN_RELAY_PUMP    6
+#define PIN_I2C_SDA       8
+#define PIN_I2C_SCL       9
+#define PIN_FLOW_PULSE    12
+#define AH172_ADDR        0x29
+#define RELAY_ACTIVE_LOW  true
+
+// ===== 3. เกณฑ์ควบคุม Closed-Loop และความปลอดภัย =====
+const int   SOIL_DRY_RAW        = 3200;
+const int   SOIL_WET_RAW        = 1300;
+const float TANK_HEIGHT_CM      = 70.0;
+const float FLOW_CALIB_FACTOR   = 98.0;
+
+const int   SOIL_TRIGGER_PCT    = 35;     // รดน้ำเมื่อความชื้นดินต่ำกว่า 35%
+const float MIN_WATER_LEVEL_PCT = 10.0;   // ห้ามเปิดปั๊มถ้าน้ำในถังเหลือต่ำกว่า 10% (กันปั๊มไหม้)
+const float TARGET_WATER_ML     = 150.0;  // ปริมาณน้ำที่จ่ายต่อรอบ (150 mL)
+const unsigned long MAX_PUMP_MS = 15000;  // ตัดปั๊มอัตโนมัติหากเกิน 15 วินาที (Safety Timeout)
+const unsigned long WATER_COOLDOWN_MS = 600000; // เว้นระยะ 10 นาทีหลังรดน้ำ
+
+// ===== ออบเจกต์และตัวแปรสถานะ =====
+OneWire oneWire(PIN_TEMP_1WIRE);
+DallasTemperature tempSensor(&oneWire);
+Adafruit_VL53L0X lox = Adafruit_VL53L0X();
+WiFiClient wifiClient;
+PubSubClient mqtt(wifiClient);
+
+bool hasAH172  = false;
+bool hasDS18B20 = false;
+
+// ข้อมูลล่าสุดจาก Node 1 (ESP-NOW)
+float node1Lux           = -1.0f;
+uint8_t node1PlantStatus = PLANT_HEALTHY;
+float node1AiConf        = 0.0f;
+unsigned long lastNode1Seen = 0;
+
+// บัฟเฟอร์ประกอบไฟล์ภาพ JPEG จาก Node 1 (สูงสุด 64 KB)
+#define MAX_IMAGE_SIZE 65536
+uint8_t *imgBuffer       = nullptr;
+size_t   imgTotalBytes   = 0;
+uint16_t currentImgId    = 0;
+uint16_t receivedChunks  = 0;
+volatile bool imageReadyToUpload = false;
+String pendingDiscordReason = "";
+
+// ตัวแปรคุมปั๊มและการไหล
+volatile uint32_t flowPulseCount = 0;
+uint32_t sessionPulses           = 0;
+bool pumpRunning                 = false;
+unsigned long pumpStartTime      = 0;
+unsigned long lastWateredTime    = 0;
+unsigned long lastPublishTime    = 0;
+
+void IRAM_ATTR onFlowPulse() { flowPulseCount++; }
+
+void setPump(bool on) {
+  pumpRunning = on;
+  digitalWrite(PIN_RELAY_PUMP, RELAY_ACTIVE_LOW ? (on ? LOW : HIGH) : (on ? HIGH : LOW));
+  if (on) {
+    noInterrupts(); flowPulseCount = 0; interrupts();
+    sessionPulses = 0;
+    pumpStartTime = millis();
+    Serial.println("[PUMP] >>> STARTED <<<");
+  } else {
+    lastWateredTime = millis();
+    Serial.println("[PUMP] >>> STOPPED <<<");
+  }
+}
+
+void requestNode1Snapshot(const String &reason) {
+  pendingDiscordReason = reason;
+  CommandPacket cmd = {HEADER_CMD_SNAP, 1};
+  esp_now_send(node1MAC, (uint8_t*)&cmd, sizeof(cmd));
+}
+
+// ===== รับข้อมูล ESP-NOW จาก Node 1 =====
+#if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 1, 0)
+void onEspNowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+#else
+void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
+#endif
+  if (len < 1) return;
+
+  if (data[0] == HEADER_TELEMETRY && len == sizeof(TelemetryPacket)) {
+    TelemetryPacket pkt;
+    memcpy(&pkt, data, sizeof(pkt));
+    node1Lux         = pkt.lux;
+    node1PlantStatus = pkt.plant_status;
+    node1AiConf      = pkt.ai_confidence;
+    lastNode1Seen    = millis();
+  }
+  else if (data[0] == HEADER_IMG_CHUNK && len >= 10 && imgBuffer != nullptr) {
+    ImageChunkPacket pkt;
+    memcpy(&pkt, data, min(len, (int)sizeof(ImageChunkPacket)));
+
+    if (pkt.image_id != currentImgId) {
+      currentImgId   = pkt.image_id;
+      receivedChunks = 0;
+      imgTotalBytes  = 0;
+    }
+
+    size_t offset = (size_t)pkt.chunk_index * CHUNK_DATA_SIZE;
+    if (offset + pkt.payload_len <= MAX_IMAGE_SIZE) {
+      memcpy(imgBuffer + offset, pkt.data, pkt.payload_len);
+      receivedChunks++;
+      if (offset + pkt.payload_len > imgTotalBytes) {
+        imgTotalBytes = offset + pkt.payload_len;
+      }
+      if (receivedChunks >= pkt.total_chunks) {
+        imageReadyToUpload = true;
+      }
+    }
+  }
+}
+
+// ===== ส่งแจ้งเตือน + แนบรูปภาพเข้า Discord Webhook =====
+void sendDiscordWithImage(const String &message, const uint8_t *jpgData, size_t jpgLen) {
+  String url = String(DISCORD_WEBHOOK_URL);
+  if (!url.startsWith("https://discord.com")) return;
+
+  String path = url.substring(String("https://discord.com").length());
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  if (!client.connect("discord.com", 443)) {
+    Serial.println("[DISCORD] Connection failed");
+    return;
+  }
+
+  String boundary = "----SmartPotBoundary7MA4YWxkTrZu0gW";
+  String jsonPayload = "{\"content\":\"" + message + "\"}";
+
+  String bodyHead = "--" + boundary + "\r\n"
+                    "Content-Disposition: form-data; name=\"payload_json\"\r\n"
+                    "Content-Type: application/json\r\n\r\n" + jsonPayload + "\r\n";
+
+  String fileHead = "";
+  String bodyTail = "\r\n--" + boundary + "--\r\n";
+
+  if (jpgData != nullptr && jpgLen > 0) {
+    fileHead = "--" + boundary + "\r\n"
+               "Content-Disposition: form-data; name=\"files[0]\"; filename=\"smartpot.jpg\"\r\n"
+               "Content-Type: image/jpeg\r\n\r\n";
+  }
+
+  size_t totalLen = bodyHead.length() + fileHead.length() + jpgLen + bodyTail.length();
+
+  client.println("POST " + path + " HTTP/1.1");
+  client.println("Host: discord.com");
+  client.println("Content-Type: multipart/form-data; boundary=" + boundary);
+  client.println("Content-Length: " + String(totalLen));
+  client.println("Connection: close");
+  client.println();
+
+  client.print(bodyHead);
+  if (jpgData != nullptr && jpgLen > 0) {
+    client.print(fileHead);
+    size_t sent = 0;
+    while (sent < jpgLen) {
+      size_t chunk = min((size_t)1024, jpgLen - sent);
+      client.write(jpgData + sent, chunk);
+      sent += chunk;
+    }
+  }
+  client.print(bodyTail);
+  client.stop();
+  Serial.println("[DISCORD] Notification sent!");
+}
+
+// ===== รับคำสั่งควบคุมระยะไกลจาก Dashboard ผ่าน MQTT =====
+void onMqttMessage(char* topic, byte* payload, unsigned int length) {
+  String msg;
+  for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
+  if (msg.indexOf("WATER_NOW") >= 0 && !pumpRunning) {
+    setPump(true);
+    requestNode1Snapshot("สั่งรดน้ำผ่าน Cloud Dashboard");
+  } else if (msg.indexOf("SNAP_NOW") >= 0) {
+    requestNode1Snapshot("สั่งถ่ายภาพอัปเดตผ่าน Dashboard");
+  }
+}
+
+void ensureConnections() {
+  if (WiFi.status() != WL_CONNECTED) {
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    while (WiFi.status() != WL_CONNECTED) { delay(300); Serial.print("."); }
+    Serial.printf("\n[WIFI] Gateway IP: %s | MAC: %s | Channel: %d\n",
+                  WiFi.localIP().toString().c_str(), WiFi.macAddress().c_str(), WiFi.channel());
+  }
+  if (!mqtt.connected()) {
+    String clientId = "SmartPot-GW-" + String((uint32_t)ESP.getEfuseMac(), HEX);
+    if (mqtt.connect(clientId.c_str())) {
+      mqtt.subscribe(MQTT_TOPIC_CMD);
+      Serial.println("[MQTT] Connected to broker");
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println("\n=== Smart Pot: Gateway (Production) ===");
+
+  pinMode(PIN_RELAY_PUMP, OUTPUT);
+  setPump(false);
+
+  analogReadResolution(12);
+  pinMode(PIN_SOIL_ADC, INPUT);
+
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+  hasAH172 = lox.begin(AH172_ADDR, false, &Wire);
+  if (hasAH172) lox.configSensor(Adafruit_VL53L0X::VL53L0X_SENSE_HIGH_ACCURACY);
+
+  tempSensor.begin();
+  hasDS18B20 = (tempSensor.getDeviceCount() > 0);
+
+  pinMode(PIN_FLOW_PULSE, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(PIN_FLOW_PULSE), onFlowPulse, FALLING);
+
+  imgBuffer = (uint8_t*)(psramFound() ? ps_malloc(MAX_IMAGE_SIZE) : malloc(MAX_IMAGE_SIZE));
+
+  WiFi.mode(WIFI_STA);
+  ensureConnections();
+
+  if (esp_now_init() == ESP_OK) {
+    esp_now_register_recv_cb(onEspNowRecv);
+    esp_now_peer_info_t peer = {};
+    memcpy(peer.peer_addr, node1MAC, 6);
+    peer.channel = 0;
+    peer.encrypt = false;
+    esp_now_add_peer(&peer);
+  }
+
+  mqtt.setServer(MQTT_BROKER, MQTT_PORT);
+  mqtt.setCallback(onMqttMessage);
+}
+
+void loop() {
+  ensureConnections();
+  mqtt.loop();
+  unsigned long now = millis();
+
+  // 1. ตรวจสอบการทำงานของปั๊มน้ำแบบ Real-time (Closed-loop Volume + Safety)
+  if (pumpRunning) {
+    noInterrupts();
+    uint32_t p = flowPulseCount;
+    flowPulseCount = 0;
+    interrupts();
+    sessionPulses += p;
+
+    float dispensedMl = (sessionPulses / (FLOW_CALIB_FACTOR * 60.0f)) * 1000.0f;
+    unsigned long elapsed = now - pumpStartTime;
+
+    if (dispensedMl >= TARGET_WATER_ML) {
+      Serial.printf("[PUMP] Target reached: %.1f mL\n", dispensedMl);
+      setPump(false);
+    } else if (elapsed > 4000 && dispensedMl < 5.0f) {
+      Serial.println("[SAFETY] No water flow detected! Stopping pump.");
+      setPump(false);
+      sendDiscordWithImage("⚠️ **แจ้งเตือน:** เปิดปั๊มแล้วไม่พบการไหลของน้ำ กรุณาเช็กสายยางหรือปั๊มน้ำ", nullptr, 0);
+    } else if (elapsed >= MAX_PUMP_MS) {
+      Serial.println("[SAFETY] Max pump duration reached.");
+      setPump(false);
+    }
+  }
+
+  // 2. อัปโหลดภาพขึ้น Discord ทันทีเมื่อรับชิ้นส่วนภาพจาก Node 1 ครบ
+  if (imageReadyToUpload) {
+    imageReadyToUpload = false;
+    String msg = "🌿 **Smart Pot Report** (" + (pendingDiscordReason.length() ? pendingDiscordReason : "อัปเดตตามรอบเวลา") + ")" +
+                 "\\n• แสง: " + String(node1Lux, 1) + " lx | สถานะใบ: " + String(node1PlantStatus);
+    sendDiscordWithImage(msg, imgBuffer, imgTotalBytes);
+    pendingDiscordReason = "";
+  }
+
+  // 3. อ่านเซนเซอร์บน Gateway, ตัดสินใจรดน้ำ และส่ง MQTT ทุก 5 วินาที
+  if (now - lastPublishTime >= 5000) {
+    lastPublishTime = now;
+
+    int soilRaw = analogRead(PIN_SOIL_ADC);
+    int soilPct = constrain(map(soilRaw, SOIL_DRY_RAW, SOIL_WET_RAW, 0, 100), 0, 100);
+
+    float tempC = -1.0f;
+    if (hasDS18B20) {
+      tempSensor.requestTemperatures();
+      tempC = tempSensor.getTempCByIndex(0);
+    }
+
+    float waterPct = -1.0f;
+    if (hasAH172) {
+      VL53L0X_RangingMeasurementData_t m;
+      lox.rangingTest(&m, false);
+      if (m.RangeStatus != 4) {
+        float distCm = m.RangeMilliMeter / 10.0f;
+        waterPct = (constrain(TANK_HEIGHT_CM - distCm, 0.0f, TANK_HEIGHT_CM) / TANK_HEIGHT_CM) * 100.0f;
+      }
+    }
+
+    // Closed-loop Decision: ดินแห้ง หรือ AI พบว่าใบเหี่ยวขาดน้ำ
+    bool needWater = (soilPct < SOIL_TRIGGER_PCT) || (node1PlantStatus == PLANT_DRY_STRESS);
+    bool cooldownOk = (lastWateredTime == 0) || (now - lastWateredTime >= WATER_COOLDOWN_MS);
+    bool tankOk = (waterPct < 0) || (waterPct >= MIN_WATER_LEVEL_PCT);
+
+    if (!pumpRunning && needWater && cooldownOk && tankOk) {
+      Serial.println("[AUTO] Triggering closed-loop watering...");
+      setPump(true);
+      requestNode1Snapshot("ระบบรดน้ำอัตโนมัติทำงาน (ความชื้นดิน " + String(soilPct) + "%)");
+    } else if (!pumpRunning && needWater && !tankOk) {
+      Serial.println("[WARN] Need water but tank level is too low!");
+    }
+
+    // แพ็ก JSON ส่งเข้า MQTT Broker (สำหรับ Dashboard)
+    JsonDocument doc;
+    doc["gateway_id"] = "GW_01";
+    doc["soil_pct"]   = soilPct;
+    doc["temp_c"]     = tempC;
+    doc["water_pct"]  = waterPct;
+    doc["pump_on"]    = pumpRunning;
+    doc["node1_lux"]  = node1Lux;
+    doc["ai_status"]  = node1PlantStatus;
+    doc["ai_conf"]    = node1AiConf;
+
+    char jsonBuf[256];
+    serializeJson(doc, jsonBuf);
+    mqtt.publish(MQTT_TOPIC_DATA, jsonBuf);
+    Serial.printf("[MQTT TX] %s\n", jsonBuf);
+  }
+}
