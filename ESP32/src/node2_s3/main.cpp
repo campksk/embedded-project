@@ -1,0 +1,150 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include "protocol.h"
+
+// ===== 1. ตั้งค่า MAC Address ของ Gateway และชื่อ Wi-Fi เพื่อล็อก Channel =====
+uint8_t gatewayMAC[]          = {0x8C, 0x45, 0x98, 0x90, 0x62, 0xBC}; // <-- แก้เป็น MAC ของ Gateway
+const char* targetSSID        = "YOUR_WIFI_SSID";                     // <-- ชื่อ Wi-Fi / Hotspot เดียวกับ Gateway
+const uint8_t fallbackChannel = 1;
+
+// ===== 2. ขาเซนเซอร์บน Node 2 =====
+#define PIN_SOIL_ADC    4
+#define PIN_TEMP_1WIRE  5
+
+const int SOIL_DRY_RAW = 3200; // ค่าดิบตอนดินแห้งสนิท
+const int SOIL_WET_RAW = 1300; // ค่าดิบตอนจุ่มน้ำ
+const unsigned long SEND_INTERVAL_MS = 5000;
+
+OneWire oneWire(PIN_TEMP_1WIRE);
+DallasTemperature tempSensor(&oneWire);
+
+bool hasDS18B20           = false;
+uint8_t activeChannel     = 1;
+unsigned long lastSendMs  = 0;
+volatile bool sendDone    = false;
+volatile bool sendSuccess = false;
+
+#if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 1, 0)
+void onDataSent(const wifi_tx_info_t *info, esp_now_send_status_t status) {
+  sendSuccess = (status == ESP_NOW_SEND_SUCCESS);
+  sendDone = true;
+}
+#else
+void onDataSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
+  sendSuccess = (status == ESP_NOW_SEND_SUCCESS);
+  sendDone = true;
+}
+#endif
+
+uint8_t detectRouterChannel(const char* ssid) {
+  int n = WiFi.scanNetworks();
+  for (int i = 0; i < n; i++) {
+    if (WiFi.SSID(i) == ssid) {
+      uint8_t ch = WiFi.channel(i);
+      WiFi.scanDelete();
+      return ch;
+    }
+  }
+  WiFi.scanDelete();
+  return fallbackChannel;
+}
+
+bool sendPacketReliable(const uint8_t *payload, size_t len, int retries = 3) {
+  for (int i = 0; i < retries; i++) {
+    sendDone = false;
+    sendSuccess = false;
+    if (esp_now_send(gatewayMAC, payload, len) == ESP_OK) {
+      unsigned long t0 = millis();
+      while (!sendDone && (millis() - t0 < 50)) delay(1);
+      if (sendDone && sendSuccess) return true;
+    }
+    delay(5);
+  }
+  return false;
+}
+
+void sendNode2Telemetry() {
+  int soilRaw = analogRead(PIN_SOIL_ADC);
+  uint8_t soilPct = (uint8_t)constrain(map(soilRaw, SOIL_DRY_RAW, SOIL_WET_RAW, 0, 100), 0, 100);
+
+  float tempC = -1.0f;
+  if (hasDS18B20) {
+    tempSensor.requestTemperatures();
+    float t = tempSensor.getTempCByIndex(0);
+    if (t > -50.0f && t < 125.0f) tempC = t;
+  }
+
+  Node2TelemetryPacket pkt;
+  pkt.header     = HEADER_NODE2_DATA;
+  pkt.node_id    = NODE_ID_SOIL_TEMP;
+  pkt.soil_raw   = (int16_t)soilRaw;
+  pkt.soil_pct   = soilPct;
+  pkt.temp_c     = tempC;
+  pkt.uptime_sec = millis() / 1000;
+
+  bool ok = sendPacketReliable((uint8_t*)&pkt, sizeof(pkt));
+  Serial.printf("[NODE 2] Soil: %4d (%3u%%) | Temp: %5.1f C | TX: %s\n",
+                pkt.soil_raw, pkt.soil_pct, pkt.temp_c, ok ? "OK" : "FAIL");
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(2500);
+  Serial.println("\n=== Smart Pot: Node 2 (Soil + Temp) ===");
+
+  analogReadResolution(12);
+  pinMode(PIN_SOIL_ADC, INPUT);
+
+  tempSensor.begin();
+  hasDS18B20 = (tempSensor.getDeviceCount() > 0);
+  Serial.println(hasDS18B20 ? "[OK]   KY-001 (DS18B20) ready (GPIO 5)"
+                            : "[WARN] KY-001 not detected (GPIO 5)");
+
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  activeChannel = detectRouterChannel(targetSSID);
+  esp_wifi_set_promiscuous(true);
+  esp_wifi_set_channel(activeChannel, WIFI_SECOND_CHAN_NONE);
+  esp_wifi_set_promiscuous(false);
+
+  Serial.printf("[INFO] Node 2 MAC: %s | Channel: %u\n",
+                WiFi.macAddress().c_str(), activeChannel);
+
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("[ERR]  ESP-NOW init failed");
+    return;
+  }
+  esp_now_register_send_cb(onDataSent);
+
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, gatewayMAC, 6);
+  peer.channel = 0;
+  peer.encrypt = false;
+  esp_now_add_peer(&peer);
+
+  sendNode2Telemetry();
+  lastSendMs = millis();
+}
+
+void loop() {
+  if (Serial.available()) {
+    char cmd = Serial.read();
+    if (cmd == 'm') {
+      Serial.printf("[INFO] Node 2 MAC: %s | Channel: %u\n",
+                    WiFi.macAddress().c_str(), activeChannel);
+    } else if (cmd == 's') {
+      sendNode2Telemetry();
+    }
+  }
+
+  unsigned long now = millis();
+  if (now - lastSendMs >= SEND_INTERVAL_MS) {
+    lastSendMs = now;
+    sendNode2Telemetry();
+  }
+  delay(10);
+}
