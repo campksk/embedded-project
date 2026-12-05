@@ -23,7 +23,7 @@ const char* MQTT_TOPIC_CMD  = "smartpot/cedt/gateway/cmd";
 const char* DISCORD_WEBHOOK_URL = "YOUR_DISCORD_WEBHOOK_URL";
 
 // MAC Address ของ Node 1 (ESP32-WROVER-CAM) สำหรับส่งคำสั่งถ่ายภาพด่วน
-uint8_t node1MAC[] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+uint8_t node1MAC[] = {0x1C, 0x8F, 0x57, 0xA0, 0xC2, 0xEC};
 
 // ===== 2. พินอุปกรณ์บน ESP32-S3 =====
 #define PIN_SOIL_ADC      4
@@ -226,19 +226,31 @@ void ensureConnections() {
 
 void setup() {
   Serial.begin(115200);
-  delay(1000);
+  delay(2500); // รอพอร์ต USB-CDC ของ ESP32-S3 เชื่อมต่อกับคอมพิวเตอร์
   Serial.println("\n=== Smart Pot: Gateway (Production) ===");
 
+  // 1. แสดง MAC Address ทันที (ไม่ต้องรอต่อสายเซนเซอร์หรือ Wi-Fi)
+  WiFi.mode(WIFI_STA);
+  Serial.printf("[INFO] Gateway MAC: %s\n", WiFi.macAddress().c_str());
+
+  // 2. ตั้งค่าขารีเลย์และ ADC
   pinMode(PIN_RELAY_PUMP, OUTPUT);
   setPump(false);
-
   analogReadResolution(12);
   pinMode(PIN_SOIL_ADC, INPUT);
 
+  // 3. เช็กก่อนว่าต่อสาย AH172 (0x29) แล้วหรือยัง เพื่อไม่ให้ขึ้น Error -1 รัวๆ
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
-  hasAH172 = lox.begin(AH172_ADDR, false, &Wire);
-  if (hasAH172) lox.configSensor(Adafruit_VL53L0X::VL53L0X_SENSE_HIGH_ACCURACY);
+  Wire.beginTransmission(AH172_ADDR);
+  if (Wire.endTransmission() == 0) {
+    hasAH172 = lox.begin(AH172_ADDR, false, &Wire);
+    if (hasAH172) lox.configSensor(Adafruit_VL53L0X::VL53L0X_SENSE_HIGH_ACCURACY);
+  } else {
+    hasAH172 = false;
+    Serial.println("[INFO] AH172 not connected yet (skipping I2C init)");
+  }
 
+  // 4. ตั้งค่าอุณหภูมิและโฟลว์เซนเซอร์
   tempSensor.begin();
   hasDS18B20 = (tempSensor.getDeviceCount() > 0);
 
@@ -247,8 +259,9 @@ void setup() {
 
   imgBuffer = (uint8_t*)(psramFound() ? ps_malloc(MAX_IMAGE_SIZE) : malloc(MAX_IMAGE_SIZE));
 
-  WiFi.mode(WIFI_STA);
+  // 5. เชื่อมต่อ Wi-Fi และตั้งค่า ESP-NOW
   ensureConnections();
+  Serial.printf("[INFO] WiFi Channel: %d\n", WiFi.channel());
 
   if (esp_now_init() == ESP_OK) {
     esp_now_register_recv_cb(onEspNowRecv);
@@ -352,5 +365,10 @@ void loop() {
     serializeJson(doc, jsonBuf);
     mqtt.publish(MQTT_TOPIC_DATA, jsonBuf);
     Serial.printf("[MQTT TX] %s\n", jsonBuf);
+  }
+
+  if (Serial.available() && Serial.read() == 'm') {
+    Serial.printf("[INFO] Gateway MAC: %s | Channel: %d\n",
+                  WiFi.macAddress().c_str(), WiFi.channel());
   }
 }
