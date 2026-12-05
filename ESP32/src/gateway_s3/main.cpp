@@ -1,3 +1,4 @@
+// ===== ไฟล์: ESP32/src/gateway_s3/main.cpp (Gateway: ESP32-S3) =====
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -7,20 +8,12 @@
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
 #include "protocol.h"
-#include "flow_meter.h"
-#include "gateway_control.h"
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
-#include <freertos/queue.h>
-
-// Phase 4 Revised: calculation and control only; Node 2 supplies soil data.
-// Keep the physical pump disconnected for initial build and dry-run testing.
-constexpr bool IRRIGATION_ENABLE_PUMP = false;
+#include "flow_meter.h"  // Phase 3: cumulative water and flow rate
 
 // ===== 1. ตั้งค่า WiFi, MQTT และ Discord Webhook =====
 const char* WIFI_SSID       = "YOUR_WIFI_SSID";
 const char* WIFI_PASS       = "YOUR_WIFI_PASSWORD";
-const char* MQTT_BROKER     = "broker.hivemq.com"; // หรือ Broker ของคุณ (เช่น EMQX / HiveMQ Cloud)
+const char* MQTT_BROKER     = "broker.hivemq.com";
 const int   MQTT_PORT       = 1883;
 const char* MQTT_TOPIC_DATA = "smartpot/cedt/gateway/telemetry";
 const char* MQTT_TOPIC_CMD  = "smartpot/cedt/gateway/cmd";
@@ -30,9 +23,9 @@ const char* DISCORD_WEBHOOK_URL = "YOUR_DISCORD_WEBHOOK_URL";
 
 // MAC Address ของ Sensor Node ทั้ง 2 ตัว
 uint8_t node1MAC[] = {0x1C, 0x8F, 0x57, 0xA0, 0xC2, 0xEC}; // Node 1 (ESP32-WROVER-CAM)
-uint8_t node2MAC[] = {0x80, 0xB5, 0x4E, 0xC1, 0xB3, 0xF4}; // <-- แก้เป็น MAC ของ Node 2 (ESP32-S3)
+uint8_t node2MAC[] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}; // <-- แก้เป็น MAC ของ Node 2 (ESP32-S3)
 
-// ===== 2. พินอุปกรณ์ที่เหลืออยู่บน Gateway (ESP32-S3) =====
+// ===== 2. พินอุปกรณ์ที่ต่ออยู่บน Gateway (ESP32-S3) =====
 #define PIN_RELAY_PUMP    6
 #define PIN_I2C_SDA       8
 #define PIN_I2C_SCL       9
@@ -41,9 +34,14 @@ uint8_t node2MAC[] = {0x80, 0xB5, 0x4E, 0xC1, 0xB3, 0xF4}; // <-- แก้เ�
 #define RELAY_ACTIVE_LOW  true
 
 // ===== 3. เกณฑ์ควบคุม Closed-Loop และความปลอดภัย =====
-const float TANK_HEIGHT_CM          = 70.0;
-const float FLOW_CALIB_FACTOR       = 98.0;
-const unsigned long NODE_STALE_MS   = 30000;  // ถือว่าข้อมูล Node เก่าเกินไปหากขาดการติดต่อเกิน 30 วิ
+const float TANK_HEIGHT_CM            = 70.0f;
+const float FLOW_CALIB_FACTOR         = 98.0f;
+const int   SOIL_TRIGGER_PCT          = 35;      // รดน้ำเมื่อความชื้นดินต่ำกว่า 35%
+const float MIN_WATER_LEVEL_PCT       = 10.0f;   // ห้ามเปิดปั๊มถ้าน้ำในถังเหลือต่ำกว่า 10% (กันปั๊มไหม้)
+const float TARGET_WATER_ML           = 150.0f;  // ปริมาณน้ำที่จ่ายต่อรอบ (150 mL)
+const unsigned long MAX_PUMP_MS       = 15000;   // ตัดปั๊มอัตโนมัติหากเกิน 15 วินาที (Safety Timeout)
+const unsigned long WATER_COOLDOWN_MS = 600000;  // เว้นระยะ 10 นาทีหลังรดน้ำ
+const unsigned long NODE_STALE_MS     = 30000;   // ถือว่าข้อมูล Node เก่าเกินไปหากขาดการติดต่อเกิน 30 วิ
 
 // ===== ออบเจกต์และตัวแปรสถานะ =====
 Adafruit_VL53L0X lox = Adafruit_VL53L0X();
@@ -52,64 +50,46 @@ PubSubClient mqtt(wifiClient);
 
 bool hasAH172 = false;
 
-// ข้อมูลล่าสุดจาก Node 1 (ESP-NOW)
-float node1Lux           = -1.0f;
-uint8_t node1PlantStatus = PLANT_HEALTHY;
-float node1AiConf        = 0.0f;
-uint16_t node1DiseaseImageId = 0;
-uint8_t node1DiseaseClass = 0;
-float node1DiseaseConfidence = 0.0f;
-unsigned long lastNode1Seen = 0;
+// ข้อมูลล่าสุดจาก Node 1 (ESP-NOW: กล้อง + แสง + AI)
+float node1Lux                = -1.0f;
+uint8_t node1PlantStatus      = PLANT_HEALTHY;
+float node1AiConf             = 0.0f;
+int   node1DiseaseClass       = -1;
+float node1DiseaseConf        = 0.0f;
+uint16_t node1DiseaseImageId  = 0;
+unsigned long lastNode1Seen   = 0;
 
-// Node 2 callback, tank task and control task exchange coherent snapshots.
-struct Node2Sample { int raw; int soil; float temp; uint32_t receivedMs; };
-struct TankSample { float pct; uint32_t sampledMs; bool valid; };
-struct ControlStatus {
-  irrigation::GatewayDecision decision;
-  bool pumpOn;
-  float flowLpm;
-  double sessionMl;
-  double totalMl;
-  float soil;
-  float tank;
-  float temp;
-  bool node2Online;
-  uint32_t nowMs;
-};
-enum class ControlEvent : uint8_t { CYCLE_STARTED, FAULT };
-struct Event { ControlEvent type; const char* reason; };
-QueueHandle_t node2Queue = nullptr, tankQueue = nullptr, statusQueue = nullptr, eventQueue = nullptr;
-TaskHandle_t controlTaskHandle = nullptr;
-irrigation::GatewayControl controller;
+// ข้อมูลล่าสุดจาก Node 2 (ESP-NOW: ความชื้นดิน + อุณหภูมิ)
+int   node2SoilRaw            = -1;
+int   node2SoilPct            = -1;
+float node2TempC              = -1.0f;
+unsigned long lastNode2Seen   = 0;
 
 // บัฟเฟอร์ประกอบไฟล์ภาพ JPEG จาก Node 1 (สูงสุด 64 KB)
 #define MAX_IMAGE_SIZE 65536
-uint8_t *imgBuffer       = nullptr;
-size_t   imgTotalBytes   = 0;
-uint16_t currentImgId    = 0;
-uint16_t receivedChunks  = 0;
+uint8_t *imgBuffer               = nullptr;
+size_t   imgTotalBytes           = 0;
+uint16_t currentImgId            = 0;
+uint16_t receivedChunks          = 0;
 volatile bool imageReadyToUpload = false;
-String pendingDiscordReason = "";
+String pendingDiscordReason      = "";
 
 // ตัวแปรคุมปั๊มและการไหล
 volatile uint32_t flowPulseCount = 0;
-// The ISR counter is free-running; never reset it between sessions.
 irrigation::FlowMeter flowMeter(FLOW_CALIB_FACTOR * 60.0);
 bool pumpRunning                 = false;
+unsigned long pumpStartTime      = 0;
+unsigned long lastWateredTime    = 0;
 unsigned long lastPublishTime    = 0;
 
 void IRAM_ATTR onFlowPulse() { flowPulseCount++; }
 
-const char *diseaseClassName(uint8_t classIndex) {
-  static const char *const names[DISEASE_CLASS_COUNT] = {
-    "Nutrition_Deficiency",
-    "Powdery_Mildew",
-    "Bacterial_Spot",
-    "Cercospora_Leaf_Spot",
-    "Curl_Virus",
-    "Healthy_Leaf"
-  };
-  return classIndex < DISEASE_CLASS_COUNT ? names[classIndex] : "Unknown";
+bool isNode1Fresh(unsigned long now) {
+  return (lastNode1Seen > 0) && (now - lastNode1Seen <= NODE_STALE_MS);
+}
+
+bool isNode2Fresh(unsigned long now) {
+  return (lastNode2Seen > 0) && (now - lastNode2Seen <= NODE_STALE_MS);
 }
 
 // Phase 3: snapshot the ISR counter without resetting it.
@@ -120,77 +100,25 @@ void updateFlowMeter(uint32_t now) {
   flowMeter.update(rawCount, now);
 }
 
-// Only the control task calls this after setup. GPIO and polarity are unchanged.
 void setPump(bool on) {
-  if (on && !IRRIGATION_ENABLE_PUMP) on = false;
-  if (on == pumpRunning) return;
-  if (on) {
+  if (on && !pumpRunning) {
     updateFlowMeter(millis());
     flowMeter.beginSession();
   }
-  digitalWrite(PIN_RELAY_PUMP, RELAY_ACTIVE_LOW ? (on ? LOW : HIGH) : (on ? HIGH : LOW));
+
+  const bool wasRunning = pumpRunning;
   pumpRunning = on;
-  if (!on) {
+  digitalWrite(PIN_RELAY_PUMP, RELAY_ACTIVE_LOW ? (on ? LOW : HIGH) : (on ? HIGH : LOW));
+  if (on) {
+    if (!wasRunning) {
+      pumpStartTime = millis();
+      Serial.println("[PUMP] >>> STARTED <<<");
+    }
+  } else {
     updateFlowMeter(millis());
     flowMeter.endSession();
-  }
-}
-
-// Keep the original I2C driver and tank geometry; only valid range results
-// are allowed to influence control. No Wi-Fi/MQTT work in this task.
-void tankTask(void*) {
-  for (;;) {
-    TankSample sample = {-1.0f, 0, false};
-    if (hasAH172) {
-      VL53L0X_RangingMeasurementData_t m = {};
-      m.RangeStatus = 255;
-      const auto rangeError = lox.rangingTest(&m, false);
-      if (rangeError == VL53L0X_ERROR_NONE && m.RangeStatus == 0) {
-        const float distCm = m.RangeMilliMeter / 10.0f;
-        sample.pct = (constrain(TANK_HEIGHT_CM - distCm, 0.0f, TANK_HEIGHT_CM) / TANK_HEIGHT_CM) * 100.0f;
-        sample.valid = true;
-      }
-    }
-    sample.sampledMs = millis();
-    xQueueOverwrite(tankQueue, &sample);
-    vTaskDelay(pdMS_TO_TICKS(500));
-  }
-}
-
-void controlTask(void*) {
-  const char* previousState = "WAIT_SENSOR";
-  TickType_t wake = xTaskGetTickCount();
-  for (;;) {
-    Node2Sample soil = {-1, -1, -1.0f, 0};
-    TankSample tank = {-1.0f, 0, false};
-    const bool received = xQueuePeek(node2Queue, &soil, 0) == pdTRUE;
-    const bool tankReceived = xQueuePeek(tankQueue, &tank, 0) == pdTRUE;
-    const uint32_t now = millis(); // take time after reading snapshots
-    const bool node2Online = received && now - soil.receivedMs <= NODE_STALE_MS;
-    updateFlowMeter(now);
-    const bool reset = ulTaskNotifyTake(pdTRUE, 0) != 0;
-    const auto decision = controller.tick({now, float(soil.soil), tank.pct,
-        flowMeter.totalMl(), soil.receivedMs, tank.sampledMs,
-        received, tankReceived && tank.valid}, IRRIGATION_ENABLE_PUMP, reset);
-    setPump(decision.pumpOn);
-    if (strcmp(previousState, decision.state) != 0) {
-      if (strcmp(decision.state, "FAULT") == 0) {
-        const Event event = {ControlEvent::FAULT, decision.reason};
-        xQueueSend(eventQueue, &event, 0);
-      } else if (strcmp(decision.state, "WATERING") == 0 &&
-                 strcmp(previousState, "SOAKING") != 0) {
-        const Event event = {ControlEvent::CYCLE_STARTED, decision.reason};
-        xQueueSend(eventQueue, &event, 0);
-      }
-      previousState = decision.state;
-    }
-    const ControlStatus status = {decision, pumpRunning, flowMeter.flowLpm(),
-        flowMeter.sessionMl(), flowMeter.totalMl(),
-        node2Online ? float(soil.soil) : -1.0f,
-        tankReceived && tank.valid && now - tank.sampledMs <= irrigation::TANK_STALE_MS ? tank.pct : -1.0f,
-        node2Online ? soil.temp : -1.0f, node2Online, now};
-    xQueueOverwrite(statusQueue, &status);
-    vTaskDelayUntil(&wake, pdMS_TO_TICKS(50));
+    lastWateredTime = millis();
+    Serial.println("[PUMP] >>> STOPPED <<<");
   }
 }
 
@@ -201,12 +129,12 @@ void requestNode1Snapshot(const String &reason) {
 }
 
 // ===== รับข้อมูล ESP-NOW จาก Node 1 และ Node 2 =====
-#if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+#if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 1, 0)
 void onEspNowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
 #else
 void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
 #endif
-  if (!data || len < 1) return;
+  if (len < 1) return;
 
   if (data[0] == HEADER_TELEMETRY && len == sizeof(TelemetryPacket)) {
     TelemetryPacket pkt;
@@ -219,24 +147,22 @@ void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
   else if (data[0] == HEADER_NODE2_DATA && len == sizeof(Node2TelemetryPacket)) {
     Node2TelemetryPacket pkt;
     memcpy(&pkt, data, sizeof(pkt));
-    // ESP-NOW callback runs in a Wi-Fi task, not an ISR.
-    // Reject unrelated nodes and impossible values before making a snapshot.
-#if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
-    if (!info) return;
-    const uint8_t* sender = info->src_addr;
-#else
-    const uint8_t* sender = mac;
-#endif
-    if (!sender || memcmp(sender, node2MAC, 6) != 0 || pkt.node_id != NODE_ID_SOIL_TEMP) return;
-    const Node2Sample sample = {pkt.soil_raw, pkt.soil_pct <= 100 ? int(pkt.soil_pct) : -1,
-                                pkt.temp_c, millis()};
-    if (node2Queue) xQueueOverwrite(node2Queue, &sample);
+    node2SoilRaw  = pkt.soil_raw;
+    node2SoilPct  = pkt.soil_pct;
+    node2TempC    = pkt.temp_c;
+    lastNode2Seen = millis();
+  }
+  else if (data[0] == HEADER_DISEASE_RESULT && len == sizeof(DiseaseResultPacket)) {
+    DiseaseResultPacket pkt;
+    memcpy(&pkt, data, sizeof(pkt));
+    node1DiseaseImageId = pkt.image_id;
+    node1DiseaseClass   = pkt.class_index;
+    node1DiseaseConf    = pkt.confidence;
+    lastNode1Seen       = millis();
   }
   else if (data[0] == HEADER_IMG_CHUNK && len >= 10 && imgBuffer != nullptr) {
-    ImageChunkPacket pkt = {};
+    ImageChunkPacket pkt;
     memcpy(&pkt, data, min(len, (int)sizeof(ImageChunkPacket)));
-    if (pkt.payload_len > CHUNK_DATA_SIZE || pkt.payload_len > len - 10 ||
-        pkt.total_chunks == 0 || pkt.chunk_index >= pkt.total_chunks) return;
     if (pkt.image_id != currentImgId) {
       currentImgId   = pkt.image_id;
       receivedChunks = 0;
@@ -271,10 +197,7 @@ void sendDiscordWithImage(const String &message, const uint8_t *jpgData, size_t 
   }
 
   String boundary = "----SmartPotBoundary7MA4YWxkTrZu0gW";
-  JsonDocument discordDoc;
-  discordDoc["content"] = message;
-  String jsonPayload;
-  serializeJson(discordDoc, jsonPayload);
+  String jsonPayload = "{\"content\":\"" + message + "\"}";
 
   String bodyHead = "--" + boundary + "\r\n"
                     "Content-Disposition: form-data; name=\"payload_json\"\r\n"
@@ -301,9 +224,8 @@ void sendDiscordWithImage(const String &message, const uint8_t *jpgData, size_t 
     size_t sent = 0;
     while (sent < jpgLen) {
       size_t chunk = min((size_t)1024, jpgLen - sent);
-      const size_t written = client.write(jpgData + sent, chunk);
-      if (written == 0) { client.stop(); return; }
-      sent += written;
+      client.write(jpgData + sent, chunk);
+      sent += chunk;
     }
   }
   client.print(bodyTail);
@@ -315,29 +237,22 @@ void sendDiscordWithImage(const String &message, const uint8_t *jpgData, size_t 
 void onMqttMessage(char* topic, byte* payload, unsigned int length) {
   String msg;
   for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
-  if (msg.indexOf("WATER_NOW") >= 0) {
-    // Public MQTT is not an authenticated actuator command channel.
-    Serial.println("[MQTT] WATER_NOW rejected; automatic controller only");
+  if (msg.indexOf("WATER_NOW") >= 0 && !pumpRunning) {
+    setPump(true);
+    requestNode1Snapshot("สั่งรดน้ำผ่าน Cloud Dashboard");
   } else if (msg.indexOf("SNAP_NOW") >= 0) {
     requestNode1Snapshot("สั่งถ่ายภาพอัปเดตผ่าน Dashboard");
   }
 }
 
 void ensureConnections() {
-  static uint32_t lastWiFiAttempt = 0, lastMqttAttempt = 0;
-  static bool wifiAttempted = false, mqttAttempted = false;
-  const uint32_t now = millis();
   if (WiFi.status() != WL_CONNECTED) {
-    if (!wifiAttempted || now - lastWiFiAttempt >= 10000) {
-      wifiAttempted = true;
-      lastWiFiAttempt = now;
-      WiFi.begin(WIFI_SSID, WIFI_PASS);
-    }
-    return;
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    while (WiFi.status() != WL_CONNECTED) { delay(300); Serial.print("."); }
+    Serial.printf("\n[WIFI] Gateway IP: %s | MAC: %s | Channel: %d\n",
+                  WiFi.localIP().toString().c_str(), WiFi.macAddress().c_str(), WiFi.channel());
   }
-  if (!mqtt.connected() && (!mqttAttempted || now - lastMqttAttempt >= 5000)) {
-    mqttAttempted = true;
-    lastMqttAttempt = now;
+  if (!mqtt.connected()) {
     String clientId = "SmartPot-GW-" + String((uint32_t)ESP.getEfuseMac(), HEX);
     if (mqtt.connect(clientId.c_str())) {
       mqtt.subscribe(MQTT_TOPIC_CMD);
@@ -347,17 +262,17 @@ void ensureConnections() {
 }
 
 void setup() {
-  // Force the relay OFF before slow setup operations. Hardware must also
-  // have a safe boot/reset state independent of this firmware.
-  pinMode(PIN_RELAY_PUMP, OUTPUT);
-  digitalWrite(PIN_RELAY_PUMP, RELAY_ACTIVE_LOW ? HIGH : LOW);
   Serial.begin(115200);
   delay(2500); // รอพอร์ต USB-CDC ของ ESP32-S3 เชื่อมต่อกับคอมพิวเตอร์
-  Serial.println("\n=== Smart Pot: Gateway (2 Sensor Nodes) ===");
+  Serial.println("\n=== Smart Pot: Gateway (2 Sensor Nodes + TFLite RX) ===");
 
   // 1. แสดง MAC Address ทันที
   WiFi.mode(WIFI_STA);
   Serial.printf("[INFO] Gateway MAC: %s\n", WiFi.macAddress().c_str());
+
+  // 2. ตั้งค่าขารีเลย์
+  pinMode(PIN_RELAY_PUMP, OUTPUT);
+  setPump(false);
 
   // 3. เช็กก่อนว่าต่อสาย AH172 (0x29) แล้วหรือยัง เพื่อไม่ให้ขึ้น Error -1 รัวๆ
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
@@ -384,18 +299,7 @@ void setup() {
   }
 
   // 5. เชื่อมต่อ Wi-Fi และตั้งค่า ESP-NOW สำหรับทั้ง Node 1 และ Node 2
-  node2Queue = xQueueCreate(1, sizeof(Node2Sample));
-  tankQueue = xQueueCreate(1, sizeof(TankSample));
-  statusQueue = xQueueCreate(1, sizeof(ControlStatus));
-  eventQueue = xQueueCreate(8, sizeof(Event));
-  if (!node2Queue || !tankQueue || !statusQueue || !eventQueue) {
-    Serial.println("[FAULT] Queue allocation failed; pump disabled");
-    return;
-  }
-  // Preserve initial association/channel discovery before ESP-NOW init.
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  const uint32_t wifiStart = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < 10000) delay(100);
+  ensureConnections();
   Serial.printf("[INFO] WiFi Channel: %d\n", WiFi.channel());
 
   if (esp_now_init() == ESP_OK) {
@@ -413,88 +317,121 @@ void setup() {
     peer2.encrypt = false;
     esp_now_add_peer(&peer2);
   }
-  // Same core as attachInterrupt() so the existing counter snapshot remains
-  // a single-core ISR/read pair; no reset of the raw counter.
-  const BaseType_t controlCore = xPortGetCoreID();
-  if (xTaskCreatePinnedToCore(tankTask, "Tank", 4096, nullptr, 2, nullptr, controlCore) != pdPASS) {
-    Serial.println("[FAULT] Tank task creation failed; pump disabled");
-    return;
-  }
-  if (xTaskCreatePinnedToCore(controlTask, "Control", 4096, nullptr, 3, &controlTaskHandle, controlCore) != pdPASS) {
-    Serial.println("[FAULT] Control task creation failed; pump disabled");
-  }
 }
 
 void loop() {
-  // Network activity may block, but does not own or drive the relay.
   ensureConnections();
-  if (mqtt.connected()) mqtt.loop();
-  ControlStatus status = {};
-  const bool haveStatus = statusQueue && xQueuePeek(statusQueue, &status, 0) == pdTRUE;
-  Event event;
-  if (eventQueue && xQueueReceive(eventQueue, &event, 0) == pdTRUE) {
-    if (event.type == ControlEvent::CYCLE_STARTED) {
-      requestNode1Snapshot("ระบบรดน้ำอัตโนมัติเริ่มทำงาน");
-    } else {
-      Serial.printf("[FAULT] %s\n", event.reason);
-      sendDiscordWithImage("Irrigation fault: " + String(event.reason), nullptr, 0);
+  mqtt.loop();
+  unsigned long now = millis();
+  updateFlowMeter(now);
+
+  // 1. ตรวจสอบการทำงานของปั๊มน้ำแบบ Real-time (Closed-loop Volume + Safety)
+  if (pumpRunning) {
+    const float dispensedMl = static_cast<float>(flowMeter.sessionMl());
+    unsigned long elapsed = now - pumpStartTime;
+    if (dispensedMl >= TARGET_WATER_ML) {
+      Serial.printf("[PUMP] Target reached: %.1f mL\n", dispensedMl);
+      setPump(false);
+    } else if (elapsed > 4000 && dispensedMl < 5.0f) {
+      Serial.println("[SAFETY] No water flow detected! Stopping pump.");
+      setPump(false);
+      sendDiscordWithImage("⚠️ **แจ้งเตือน:** เปิดปั๊มแล้วไม่พบการไหลของน้ำ กรุณาเช็กสายยางหรือปั๊มน้ำ", nullptr, 0);
+    } else if (elapsed >= MAX_PUMP_MS) {
+      Serial.println("[SAFETY] Max pump duration reached.");
+      setPump(false);
     }
   }
-  // Existing camera-to-Discord path, independent of irrigation.
+
+  // 2. อัปโหลดภาพขึ้น Discord ทันทีเมื่อรับชิ้นส่วนภาพจาก Node 1 ครบ
   if (imageReadyToUpload) {
     imageReadyToUpload = false;
-    String msg = "Smart Pot Report: " + (pendingDiscordReason.length() ? pendingDiscordReason : "อัปเดตตามรอบเวลา");
-    msg += "\nSoil: " + (haveStatus && status.node2Online ? String(status.soil, 1) + "%" : "N/A");
-    msg += " | Temp: " + (haveStatus && status.node2Online ? String(status.temp, 1) + " C" : "N/A");
-    msg += "\nLight: " + String(node1Lux, 1) + " lx | Plant status: " + String(node1PlantStatus);
-    // Supplied protocol.h has no disease-class packet. Do not invent a result.
-    msg += "\nAI disease: unavailable (class not in current protocol)";
+    String diseaseText = (node1DiseaseClass >= 0)
+                         ? ("Class " + String(node1DiseaseClass) + " (" + String(node1DiseaseConf * 100.0f, 1) + "%)")
+                         : "N/A";
+    String msg = "🌿 **Smart Pot Report** (" + (pendingDiscordReason.length() ? pendingDiscordReason : "อัปเดตตามรอบเวลา") + ")" +
+                 "\\n• ความชื้นดิน: " + (isNode2Fresh(now) ? String(node2SoilPct) + "%" : "N/A") +
+                 " | อุณหภูมิ: " + (isNode2Fresh(now) ? String(node2TempC, 1) + "°C" : "N/A") +
+                 "\\n• แสง: " + String(node1Lux, 1) + " lx | สถานะใบ: " + String(node1PlantStatus) +
+                 "\\n• ผล AI โรคพริก: " + diseaseText;
     sendDiscordWithImage(msg, imgBuffer, imgTotalBytes);
     pendingDiscordReason = "";
   }
-  const uint32_t now = millis();
+
+  // 3. อ่านเซนเซอร์บน Gateway, รวมข้อมูลจาก Node 1 & 2 และส่ง MQTT ทุก 5 วินาที
   if (now - lastPublishTime >= 5000) {
     lastPublishTime = now;
-    if (statusQueue && xQueuePeek(statusQueue, &status, 0) == pdTRUE) {
-      JsonDocument doc;
-      doc["gateway_id"] = "GW_01";
-      doc["soil_pct"] = status.soil;
-      doc["temp_c"] = status.temp;
-      doc["water_pct"] = status.tank;
-      doc["pump_on"] = status.pumpOn;
-      doc["node1_lux"] = node1Lux;
-      doc["ai_status"] = node1PlantStatus;
-      doc["ai_conf"] = node1AiConf;
-      doc["node2_online"] = status.node2Online;
-      doc["flow_lpm"] = status.flowLpm;
-      doc["session_water_ml"] = status.sessionMl;
-      doc["total_water_ml"] = status.totalMl;
-      doc["uptime_ms"] = status.nowMs;
-      doc["controller_state"] = status.decision.state;
-      doc["controller_reason"] = status.decision.reason;
-      doc["target_soil_pct"] = irrigation::TARGET_SOIL;
-      doc["dose_ml"] = status.decision.doseMl;
-      doc["preview_dose_ml"] = status.decision.previewMl;
-      doc["moisture_error_pp"] = status.decision.error;
-      doc["sensors_fresh"] = status.decision.fresh;
-      doc["irrigation_enabled"] = IRRIGATION_ENABLE_PUMP;
-      char jsonBuf[768];
-      if (measureJson(doc) < sizeof(jsonBuf)) {
-        serializeJson(doc, jsonBuf, sizeof(jsonBuf));
-        Serial.printf("[TELEMETRY] %s\n", jsonBuf);
-        if (mqtt.connected() && !mqtt.publish(MQTT_TOPIC_DATA, jsonBuf))
-          Serial.println("[MQTT] Publish failed");
-      } else Serial.println("[MQTT] JSON too large");
+
+    const bool node1Fresh = isNode1Fresh(now);
+    const bool node2Fresh = isNode2Fresh(now);
+    const int   soilPct   = node2Fresh ? node2SoilPct : -1;
+    const float tempC     = node2Fresh ? node2TempC   : -1.0f;
+
+    float waterPct = -1.0f;
+    if (hasAH172) {
+      VL53L0X_RangingMeasurementData_t m;
+      lox.rangingTest(&m, false);
+      if (m.RangeStatus != 4) {
+        float distCm = m.RangeMilliMeter / 10.0f;
+        waterPct = (constrain(TANK_HEIGHT_CM - distCm, 0.0f, TANK_HEIGHT_CM) / TANK_HEIGHT_CM) * 100.0f;
+      }
+    }
+
+    // Closed-loop Decision: ดินแห้ง (ต้องเป็นค่าล่าสุดจาก Node 2 เท่านั้น) หรือ AI พบว่าใบเหี่ยวขาดน้ำ
+    bool soilDry    = node2Fresh && (soilPct >= 0) && (soilPct < SOIL_TRIGGER_PCT);
+    bool needWater  = soilDry || (node1Fresh && node1PlantStatus == PLANT_DRY_STRESS);
+    bool cooldownOk = (lastWateredTime == 0) || (now - lastWateredTime >= WATER_COOLDOWN_MS);
+    bool tankOk     = (waterPct < 0) || (waterPct >= MIN_WATER_LEVEL_PCT);
+
+    if (!pumpRunning && needWater && cooldownOk && tankOk) {
+      Serial.println("[AUTO] Triggering closed-loop watering...");
+      setPump(true);
+      requestNode1Snapshot("ระบบรดน้ำอัตโนมัติทำงาน (ความชื้นดิน " + String(soilPct) + "%)");
+    } else if (!pumpRunning && needWater && !tankOk) {
+      Serial.println("[WARN] Need water but tank level is too low!");
+    }
+
+    // แพ็ก JSON ส่งเข้า MQTT Broker (รักษา Key เดิมทั้งหมด + เพิ่มสถานะ Node 2 และผล TFLite)
+    JsonDocument doc;
+    doc["gateway_id"]    = "GW_01";
+    doc["soil_pct"]      = soilPct;
+    doc["temp_c"]        = tempC;
+    doc["water_pct"]     = waterPct;
+    doc["pump_on"]       = pumpRunning;
+    doc["node1_online"]  = node1Fresh;
+    doc["node1_lux"]     = node1Lux;
+    doc["ai_status"]     = node1PlantStatus;
+    doc["ai_conf"]       = node1AiConf;
+    doc["disease_class"] = node1DiseaseClass;
+    doc["disease_conf"]  = node1DiseaseConf;
+    doc["node2_online"]  = node2Fresh;
+
+    const uint32_t sampleNow = millis();
+    updateFlowMeter(sampleNow);
+    doc["flow_lpm"]         = flowMeter.flowLpm();
+    doc["session_water_ml"] = flowMeter.sessionMl();
+    doc["total_water_ml"]   = flowMeter.totalMl();
+    doc["uptime_ms"]        = sampleNow;
+
+    char jsonBuf[640];
+    if (measureJson(doc) < sizeof(jsonBuf)) {
+      serializeJson(doc, jsonBuf, sizeof(jsonBuf));
+      if (mqtt.publish(MQTT_TOPIC_DATA, jsonBuf)) {
+        Serial.printf("[MQTT TX] %s\n", jsonBuf);
+      } else {
+        Serial.println("[MQTT] Publish failed");
+      }
+    } else {
+      Serial.println("[MQTT] JSON too large");
     }
   }
+
   if (Serial.available()) {
-    const char cmd = Serial.read();
+    char cmd = Serial.read();
     if (cmd == 'm') {
-      Serial.printf("[INFO] Gateway MAC: %s | Channel: %d\n", WiFi.macAddress().c_str(), WiFi.channel());
-    } else if (cmd == 'r' && controlTaskHandle) {
-      // Physical/local serial only: inspect equipment before requesting reset.
-      xTaskNotifyGive(controlTaskHandle);
+      Serial.printf("[INFO] Gateway MAC: %s | Channel: %d\n",
+                    WiFi.macAddress().c_str(), WiFi.channel());
+    } else if (cmd == 's') {
+      requestNode1Snapshot("ทดสอบถ่ายภาพผ่าน Serial");
     }
   }
-  delay(10);
 }
