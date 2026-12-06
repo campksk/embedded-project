@@ -19,7 +19,7 @@
 #endif
 
 #ifndef DISCORD_WEBHOOK_URL
-#define DISCORD_WEBHOOK_URL "YOUR_DISCORD_WEBHOOK_URL";
+#define DISCORD_WEBHOOK_URL "YOUR_DISCORD_WEBHOOK_URL"
 #endif
 
 // ===== 1. ตั้งค่า MQTT และ Discord Webhook =====
@@ -30,7 +30,7 @@ const char* MQTT_TOPIC_CMD  = "smartpot/cedt/gateway/cmd";
 
 // MAC Address ของ Sensor Node ทั้ง 2 ตัว
 uint8_t node1MAC[] = {0x1C, 0x8F, 0x57, 0xA0, 0xC2, 0xEC}; // Node 1 (ESP32-WROVER-CAM)
-uint8_t node2MAC[] = {0x80, 0xB5, 0x4E, 0xC1, 0xB3, 0xF4}; // <-- แก้เป็น MAC ของ Node 2 (ESP32-S3)
+uint8_t node2MAC[] = {0x80, 0xB5, 0x4E, 0xC1, 0xB3, 0xF4}; // Node 2 (ESP32-S3)
 
 // ===== 2. พินอุปกรณ์ที่ต่ออยู่บน Gateway (ESP32-S3) =====
 #define PIN_RELAY_PUMP    6
@@ -281,24 +281,49 @@ void setup() {
   pinMode(PIN_RELAY_PUMP, OUTPUT);
   setPump(false);
 
-  // 3. เช็กการเชื่อมต่อ AH172 (0x29) และตั้งค่าความเสถียรของบัส I2C
+  // 3. สแกนบัส I2C ทั้งหมดและเชื่อมต่อ AH172 (VL53L0X @ 0x29)
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
-  Wire.setClock(100000);
+  Wire.setClock(25000);
   Wire.setTimeOut(100);
   delay(50);
 
-  Wire.beginTransmission(AH172_ADDR);
-  if (Wire.endTransmission() == 0) {
+  Serial.printf("[I2C] Scanning bus on SDA=%d, SCL=%d...\n", PIN_I2C_SDA, PIN_I2C_SCL);
+  bool found0x29 = false;
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission(true) == 0) {
+      Serial.printf("[I2C] Found device at 0x%02X\n", addr);
+      if (addr == AH172_ADDR) found0x29 = true;
+    }
+  }
+
+  if (found0x29) {
+    // ทดสอบอ่าน Model ID (0xC0) แบบส่ง STOP ปกติ เทียบกับ Repeated Start
+    Wire.beginTransmission(AH172_ADDR);
+    Wire.write(0xC0);
+    uint8_t errStop = Wire.endTransmission(true);
+    size_t nStop = Wire.requestFrom((uint8_t)AH172_ADDR, (size_t)1, true);
+    uint8_t idStop = (nStop == 1) ? Wire.read() : 0x00;
+
+    Wire.beginTransmission(AH172_ADDR);
+    Wire.write(0xC0);
+    uint8_t errRep = Wire.endTransmission(false);
+    size_t nRep = Wire.requestFrom((uint8_t)AH172_ADDR, (size_t)1, true);
+    uint8_t idRep = (nRep == 1) ? Wire.read() : 0x00;
+
+    Serial.printf("[I2C] Test 0xC0 -> STOP(err=%u, n=%u, id=0x%02X) | REP(err=%u, n=%u, id=0x%02X)\n",
+                  errStop, (unsigned)nStop, idStop, errRep, (unsigned)nRep, idRep);
+
     hasAH172 = lox.begin(AH172_ADDR, false, &Wire);
     if (hasAH172) {
       lox.configSensor(Adafruit_VL53L0X::VL53L0X_SENSE_HIGH_ACCURACY);
-      Serial.println("[OK]   AH172 (VL53L0X) ready on SDA=8, SCL=9");
+      Serial.printf("[OK]   AH172 (VL53L0X) ready on SDA=%d, SCL=%d\n", PIN_I2C_SDA, PIN_I2C_SCL);
     } else {
-      Serial.println("[ERR]  AH172 found at 0x29, but lox.begin() failed");
+      Serial.println("[ERR]  Found 0x29, but lox.begin() failed");
     }
   } else {
     hasAH172 = false;
-    Serial.println("[INFO] AH172 not connected yet (skipping I2C init)");
+    Serial.printf("[WARN] No I2C device found on SDA=%d, SCL=%d\n", PIN_I2C_SDA, PIN_I2C_SCL);
   }
 
   // 4. ตั้งค่าโฟลว์เซนเซอร์
