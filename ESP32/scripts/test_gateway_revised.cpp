@@ -6,6 +6,17 @@
 using namespace irrigation;
 static bool eq(const char* a,const char* b){return std::strcmp(a,b)==0;}
 int main(){
+    assert(validateSoilPct(0,100)==-1);
+    assert(validateSoilPct(4095,0)==-1);
+    assert(validateSoilPct(-1,30)==-1);
+    assert(validateSoilPct(5000,0)==-1);
+    assert(validateSoilPct(2000,101)==-1);
+    assert(validateSoilPct(2630,30)==30);
+    GatewayControl adc;
+    assert(adc.tick({1000,30,80,0,1000,1000,true,true},true).pumpOn);
+    auto invalid = adc.tick({2000,float(validateSoilPct(4095,0)),80,10,2000,2000,true,true},true);
+    assert(!invalid.pumpOn && eq(invalid.state,"FAULT") && eq(invalid.reason,"INVALID_SENSOR"));
+    std::cout<<"ADC validation and active pump stop: PASS\n";
     GatewayControl c;
     GatewaySample s={0,30,80,0,0,0,false,false};
     auto o=c.tick(s,true);
