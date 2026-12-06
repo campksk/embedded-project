@@ -1,0 +1,419 @@
+:root {
+  color-scheme: dark;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #e8e9e8;
+  background: #171a18;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  --surface: #1d201e;
+  --border: #393d3a;
+  --muted: #a7aaa7;
+  --green: #20c56a;
+  --orange: #f59e0b;
+  --blue: #4285ff;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  min-width: 320px;
+  min-height: 100vh;
+  margin: 0;
+  padding: 28px 18px;
+}
+
+.dashboard {
+  width: min(100%, 980px);
+  margin: 0 auto;
+  padding: 26px 28px 20px;
+  border: 1px solid #343835;
+  border-radius: 22px;
+  background: var(--surface);
+  box-shadow: 0 24px 80px rgb(0 0 0 / 18%);
+}
+
+.topbar,
+.brand,
+.connection-wrap,
+.section-heading,
+.chart-legend,
+.footer {
+  display: flex;
+  align-items: center;
+}
+
+.topbar,
+.section-heading,
+.footer {
+  justify-content: space-between;
+}
+
+.brand {
+  gap: 14px;
+}
+
+.brand-icon {
+  display: grid;
+  width: 26px;
+  height: 34px;
+  color: var(--green);
+  place-items: center;
+}
+
+.brand-icon svg {
+  width: 26px;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 2;
+}
+
+h1,
+h2,
+p {
+  margin: 0;
+}
+
+h1 {
+  font-size: clamp(20px, 3vw, 24px);
+  font-weight: 700;
+  letter-spacing: -0.035em;
+}
+
+.subtitle {
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.connection-wrap {
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: #153322;
+  color: var(--green);
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.connection-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 12px currentColor;
+}
+
+.connection-wrap[data-state="connecting"] {
+  background: #342b16;
+  color: #f4c453;
+}
+
+.connection-wrap[data-state="offline"] {
+  background: #391e20;
+  color: #ff7777;
+}
+
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 24px;
+}
+
+.metric-card {
+  min-height: 118px;
+  padding: 15px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #1c1f1d;
+}
+
+.metric-icon {
+  display: block;
+  height: 22px;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.green {
+  color: var(--green);
+}
+
+.orange {
+  color: var(--orange);
+}
+
+.blue {
+  color: var(--blue);
+}
+
+.metric-card p {
+  margin-top: 5px;
+  color: #c2c4c2;
+  font-size: 15px;
+}
+
+.metric-card strong {
+  display: block;
+  margin-top: 8px;
+  font-size: 24px;
+  font-weight: 680;
+  letter-spacing: -0.025em;
+}
+
+.controller {
+  display: grid;
+  gap: 0;
+  margin-top: 24px;
+  padding: 14px 0 12px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+.status-row {
+  display: flex;
+  min-height: 47px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  color: #c4c6c4;
+  font-size: 15px;
+}
+
+.status-row strong {
+  color: #e5e6e5;
+  font-size: 16px;
+  font-weight: 680;
+  text-align: right;
+}
+
+.history-section {
+  padding: 24px 0 22px;
+  border-bottom: 1px solid var(--border);
+}
+
+.section-heading {
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+h2 {
+  font-size: 17px;
+  font-weight: 650;
+}
+
+.section-heading p {
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.history-range {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.chart {
+  width: 100%;
+  min-height: 210px;
+}
+
+.chart svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.chart-empty {
+  display: grid;
+  min-height: 210px;
+  color: var(--muted);
+  font-size: 14px;
+  place-items: center;
+}
+
+.chart-grid {
+  stroke: #343835;
+  stroke-dasharray: 4 5;
+  stroke-width: 1;
+}
+
+.chart-axis,
+.chart-time {
+  fill: #8d918e;
+  font-family: inherit;
+  font-size: 12px;
+}
+
+.soil-line {
+  fill: none;
+  stroke: var(--blue);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 2.5;
+}
+
+.soil-point {
+  fill: var(--blue);
+  stroke: #1d201e;
+  stroke-width: 2;
+}
+
+.target-line {
+  stroke: var(--green);
+  stroke-dasharray: 6 5;
+  stroke-width: 2;
+}
+
+.chart-legend {
+  justify-content: center;
+  gap: 24px;
+  margin-top: 5px;
+  color: #d5d7d5;
+  font-size: 13px;
+}
+
+.chart-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.legend-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+
+.soil-dot {
+  background: var(--blue);
+}
+
+.target-dot {
+  background: var(--green);
+}
+
+.health-card {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 18px 0 8px;
+}
+
+.plant-mark {
+  display: grid;
+  width: 76px;
+  height: 76px;
+  flex: 0 0 76px;
+  border: 1px solid #274a34;
+  border-radius: 16px;
+  background: linear-gradient(145deg, #173322, #202c24);
+  color: var(--green);
+  place-items: center;
+}
+
+.plant-mark svg {
+  width: 46px;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 2;
+}
+
+.health-copy {
+  min-width: 0;
+}
+
+.eyebrow {
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.health-status {
+  display: block;
+  margin-top: 5px;
+  color: var(--green);
+  font-size: 18px;
+  font-weight: 650;
+}
+
+.health-status[data-state="warning"] {
+  color: #f4c453;
+}
+
+.health-status[data-state="alert"] {
+  color: #ff7777;
+}
+
+.health-status[data-state="unknown"] {
+  color: var(--muted);
+}
+
+.health-detail {
+  margin-top: 4px;
+  color: #b7bab7;
+  font-size: 13px;
+}
+
+.disease-detail:empty {
+  display: none;
+}
+
+.footer {
+  gap: 12px;
+  margin-top: 15px;
+  color: #858a86;
+  font-size: 11px;
+}
+
+@media (max-width: 560px) {
+  body {
+    padding: 12px 10px;
+  }
+
+  .dashboard {
+    padding: 20px 16px 16px;
+    border-radius: 18px;
+  }
+
+  .metrics {
+    gap: 8px;
+    margin-top: 20px;
+  }
+
+  .metric-card {
+    min-height: 108px;
+    padding: 13px 12px;
+  }
+
+  .metric-card strong {
+    font-size: 21px;
+  }
+
+  .status-row {
+    font-size: 13px;
+  }
+
+  .status-row strong {
+    font-size: 14px;
+  }
+
+  .chart {
+    min-height: 175px;
+  }
+
+  .chart-empty {
+    min-height: 175px;
+  }
+
+  .footer {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}
