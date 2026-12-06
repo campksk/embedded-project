@@ -16,7 +16,7 @@
 #include <freertos/queue.h>
 #include <cstring>
 
-// Keep disabled until calibration and supervised hardware safety tests pass.
+// Keep disabled until calibration and supervised hardware safety tests pass. Pull requset???
 constexpr bool IRRIGATION_ENABLE_PUMP = false;
 // Phase 6: explicitly select mode. Never switch automatically on a flow fault.
 constexpr irrigation::DosingMode DOSING_MODE =
