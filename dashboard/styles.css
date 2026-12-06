@@ -197,6 +197,95 @@ h1 {
   border-bottom: 1px solid var(--border);
 }
 
+.config-section {
+  padding: 20px 0 22px;
+  border-bottom: 1px solid var(--border);
+}
+
+.sync-badge {
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: #282c29;
+  color: var(--muted);
+}
+
+.sync-badge[data-state="synced"] {
+  background: #153322;
+  color: var(--green);
+}
+
+.sync-badge[data-state="pending"] {
+  background: #342b16;
+  color: #f4c453;
+}
+
+.config-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+
+.config-field,
+.config-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #c4c6c4;
+  font-size: 14px;
+}
+
+.config-field input[type="number"] {
+  width: 78px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #171a18;
+  color: #e8e9e8;
+  font: inherit;
+}
+
+.config-toggle input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--green);
+}
+
+.config-form button {
+  margin-left: auto;
+  padding: 8px 16px;
+  border: 1px solid #274a34;
+  border-radius: 8px;
+  background: #153322;
+  color: var(--green);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.config-form button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.config-feedback {
+  margin-top: 8px;
+  min-height: 16px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.config-feedback[data-state="ok"] {
+  color: var(--green);
+}
+
+.config-feedback[data-state="error"] {
+  color: #ff7777;
+}
+
 .section-heading {
   gap: 16px;
   margin-bottom: 12px;

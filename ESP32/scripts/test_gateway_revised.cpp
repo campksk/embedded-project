@@ -91,5 +91,21 @@ int main(){
     s={100,48,80,0,0xfffffff0u,0xfffffff0u,true,true};
     o=wrap.tick(s,true);
     assert(o.fresh&&eq(o.state,"IDLE"));
-    std::cout<<"Millis rollover freshness: PASS\nAll revised gateway tests passed!\n";
+    GatewayControl customTarget;
+    s={1000,30,80,0,1000,1000,true,true};
+    o=customTarget.tick(s,true,false,70.0f);
+    assert(o.pumpOn&&o.error==40.0f&&o.doseMl==50.0f);
+    s={2000,65,80,50,2000,2000,true,true};
+    o=customTarget.tick(s,true,false,70.0f);
+    assert(!o.pumpOn&&eq(o.state,"SOAKING"));
+    s={62000,65,80,50,62000,62000,true,true};
+    o=customTarget.tick(s,true,false,70.0f);
+    assert(o.pumpOn&&o.doseMl==50.0f);
+    s={63000,70,80,100,63000,63000,true,true};
+    o=customTarget.tick(s,true,false,70.0f);
+    assert(!o.pumpOn&&eq(o.state,"SOAKING"));
+    s={123000,70,80,100,123000,123000,true,true};
+    o=customTarget.tick(s,true,false,70.0f);
+    assert(eq(o.state,"IDLE")&&eq(o.reason,"TARGET_REACHED"));
+    std::cout<<"Millis rollover freshness and custom target: PASS\nAll revised gateway tests passed!\n";
 }

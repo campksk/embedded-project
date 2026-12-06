@@ -1,18 +1,30 @@
 (() => {
-  const BROKER_URL = "wss://broker.hivemq.com:8884/mqtt";
-  const TELEMETRY_TOPIC = "smartpot/cedt/gateway/telemetry";
-  const HISTORY_KEY = "smart-chili-dashboard-history-v1";
-  const HISTORY_WINDOW_MS = 12 * 60 * 60 * 1000;
-  const HISTORY_INTERVAL_MS = 60 * 1000;
-  const MAX_HISTORY_POINTS = 720;
+  const params = new URLSearchParams(window.location.search);
+  const rawGw = params.get("gateway") || "GW_01";
+  const GATEWAY_ID = /^[A-Za-z0-9_-]{1,64}$/.test(rawGw) ? rawGw : "GW_01";
+  const API_BASE = `/api/devices/${encodeURIComponent(GATEWAY_ID)}`;
+
+  const LATEST_POLL_MS = 5000;
+  const HISTORY_POLL_MS = 60000;
+  const HISTORY_HOURS = 12;
+  const HISTORY_WINDOW_MS = HISTORY_HOURS * 60 * 60 * 1000;
   const SENSOR_STALE_MS = 30 * 1000;
   const SVG_NS = "http://www.w3.org/2000/svg";
 
   const el = (id) => document.getElementById(id);
   const connectionWrap = document.querySelector(".connection-wrap");
-  let latest = null;
-  let lastMessageAt = 0;
-  let history = loadHistory();
+  const configForm = el("config-form");
+  const targetInput = el("config-target-input");
+  const enabledInput = el("config-enabled-input");
+  const saveBtn = el("config-save-btn");
+  const syncBadge = el("config-sync-badge");
+  const configFeedback = el("config-feedback");
+
+  let history = [];
+  let configDirty = false;
+  let configInitialized = false;
+
+  el("gateway-label").textContent = `Backend + MongoDB · ${GATEWAY_ID}`;
 
   function isNumber(value) {
     return typeof value === "number" && Number.isFinite(value);
@@ -26,65 +38,16 @@
     return usable(value, 0, 100) ? `${value.toFixed(1)}%` : "--";
   }
 
-  function loadHistory() {
-    try {
-      const saved = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
-      if (!Array.isArray(saved)) throw new Error("Stored history is not an array");
-      return saved.filter((point) =>
-        point &&
-        isNumber(point.at) &&
-        usable(point.soil, 0, 100) &&
-        (point.target === null || usable(point.target, 0, 100))
-      ).filter((point) => Date.now() - point.at <= HISTORY_WINDOW_MS).slice(-MAX_HISTORY_POINTS);
-    } catch (error) {
-      console.warn("Could not load dashboard history:", error);
-      return [];
-    }
-  }
-
-  function saveHistory() {
-    try {
-      localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
-    } catch (error) {
-      console.warn("Could not save dashboard history:", error);
-    }
+  function formatWater(amount) {
+    if (!usable(amount, 0, Number.MAX_SAFE_INTEGER)) return "--";
+    return amount < 1000
+      ? `${amount.toLocaleString(undefined, { maximumFractionDigits: 1 })} ml`
+      : `${(amount / 1000).toLocaleString(undefined, { maximumFractionDigits: 2 })} L`;
   }
 
   function setConnection(state, label) {
     connectionWrap.dataset.state = state;
     el("connection-status").textContent = label;
-  }
-
-  function updateReadings(data, receivedAt, record = true) {
-    const node2Online = data.node2_online === true;
-    const node1Online = data.node1_online === true;
-    el("soil-value").textContent = node2Online ? displayPercent(data.soil_pct) : "--";
-    el("temperature-value").textContent =
-      node2Online && usable(data.temp_c, -40, 100) ? `${data.temp_c.toFixed(1)}°C` : "--";
-    el("light-value").textContent =
-      node1Online && usable(data.node1_lux, 0, 200000)
-        ? `${Math.round(data.node1_lux).toLocaleString()} lx`
-        : "--";
-    el("tank-value").textContent = displayPercent(data.water_pct);
-
-    el("controller-state").textContent =
-      typeof data.controller_state === "string" ? data.controller_state.replaceAll("_", " ") : "--";
-    el("pump-state").textContent =
-      typeof data.pump_on === "boolean" ? (data.pump_on ? "ON" : "OFF") : "--";
-    el("target-value").textContent = displayPercent(data.target_soil_pct);
-    if (usable(data.total_water_ml, 0, Number.MAX_SAFE_INTEGER)) {
-      const amount = data.total_water_ml;
-      el("water-total").textContent = amount < 1000
-        ? `${amount.toLocaleString(undefined, { maximumFractionDigits: 1 })} ml`
-        : `${(amount / 1000).toLocaleString(undefined, { maximumFractionDigits: 2 })} L`;
-    } else {
-      el("water-total").textContent = "--";
-    }
-
-    updatePlantHealth(data);
-    el("last-updated").textContent = `Last update: ${new Date(receivedAt).toLocaleTimeString()}`;
-    if (record) recordHistory(data, receivedAt);
-    drawChart();
   }
 
   function updatePlantHealth(data) {
@@ -125,19 +88,61 @@
     }
   }
 
-  function recordHistory(data, at) {
-    if (data.node2_online !== true || !usable(data.soil_pct, 0, 100)) return;
-    const last = history[history.length - 1];
-    if (last && at - last.at < HISTORY_INTERVAL_MS) return;
-    history.push({
-      at,
-      soil: data.soil_pct,
-      target: usable(data.target_soil_pct, 0, 100) ? data.target_soil_pct : null
-    });
-    history = history
-      .filter((point) => at - point.at <= HISTORY_WINDOW_MS)
-      .slice(-MAX_HISTORY_POINTS);
-    saveHistory();
+  function updateReadings(data) {
+    const node2Online = data.node2_online === true;
+    const node1Online = data.node1_online === true;
+
+    el("soil-value").textContent = node2Online ? displayPercent(data.soil_pct) : "--";
+    el("temperature-value").textContent =
+      node2Online && usable(data.temp_c, -40, 100) ? `${data.temp_c.toFixed(1)}°C` : "--";
+    el("light-value").textContent =
+      node1Online && usable(data.node1_lux, 0, 200000)
+        ? `${Math.round(data.node1_lux).toLocaleString()} lx`
+        : "--";
+    el("tank-value").textContent = displayPercent(data.water_pct);
+
+    el("controller-state").textContent =
+      typeof data.controller_state === "string" ? data.controller_state.replaceAll("_", " ") : "--";
+    el("pump-state").textContent =
+      typeof data.pump_on === "boolean" ? (data.pump_on ? "ON" : "OFF") : "--";
+    el("target-value").textContent = displayPercent(data.target_soil_pct);
+    el("water-total").textContent = formatWater(data.lifetime_water_ml);
+    el("boot-water-total").textContent = formatWater(data.total_water_ml);
+
+    updatePlantHealth(data);
+    const updatedMs = Date.parse(data.timestamp);
+    el("last-updated").textContent = Number.isFinite(updatedMs)
+      ? `Last update: ${new Date(updatedMs).toLocaleTimeString()}`
+      : "Last update: waiting for telemetry";
+  }
+
+  function updateConfigStatus(payload) {
+    const desired = payload.desired_config;
+    const telemetry = payload.telemetry;
+
+    if (!configInitialized || !configDirty) {
+      const source = desired || telemetry;
+      if (source) {
+        if (usable(source.target_soil_pct, 0, 100)) {
+          targetInput.value = String(source.target_soil_pct);
+        }
+        if (typeof source.irrigation_enabled === "boolean") {
+          enabledInput.checked = source.irrigation_enabled;
+        }
+        configInitialized = true;
+      }
+    }
+
+    if (!desired && !telemetry) {
+      syncBadge.dataset.state = "unknown";
+      syncBadge.textContent = "Waiting";
+    } else if (payload.config_synced) {
+      syncBadge.dataset.state = "synced";
+      syncBadge.textContent = "Synced";
+    } else {
+      syncBadge.dataset.state = "pending";
+      syncBadge.textContent = "Pending ESP32 sync";
+    }
   }
 
   function svgElement(tag, attributes, text) {
@@ -150,8 +155,8 @@
   function drawChart() {
     const chart = el("chart");
     const now = Date.now();
-    history = history.filter((point) => now - point.at <= HISTORY_WINDOW_MS);
-    if (history.length === 0) {
+    const visible = history.filter((point) => now - point.at <= HISTORY_WINDOW_MS);
+    if (visible.length === 0) {
       chart.replaceChildren(Object.assign(document.createElement("p"), {
         className: "chart-empty",
         textContent: "Waiting for valid soil moisture readings…"
@@ -167,7 +172,7 @@
     const bottom = 30;
     const plotWidth = width - left - right;
     const plotHeight = height - top - bottom;
-    const firstAt = Math.max(now - HISTORY_WINDOW_MS, history[0].at);
+    const firstAt = Math.max(now - HISTORY_WINDOW_MS, visible[0].at);
     const span = Math.max(1, now - firstAt);
     const x = (at) => left + ((at - firstAt) / span) * plotWidth;
     const y = (value) => top + ((100 - value) / 100) * plotHeight;
@@ -187,7 +192,7 @@
       }, `${value}%`));
     });
 
-    const targetPoints = history.filter((point) => usable(point.target, 0, 100));
+    const targetPoints = visible.filter((point) => usable(point.target, 0, 100));
     if (targetPoints.length) {
       const target = targetPoints[targetPoints.length - 1].target;
       svg.appendChild(svgElement("line", {
@@ -195,26 +200,26 @@
       }));
     }
 
-    const path = history.map((point, index) =>
+    const path = visible.map((point, index) =>
       `${index === 0 ? "M" : "L"} ${x(point.at).toFixed(1)} ${y(point.soil).toFixed(1)}`
     ).join(" ");
     svg.appendChild(svgElement("path", { d: path, class: "soil-line" }));
-    history.forEach((point) => {
+    visible.forEach((point) => {
       svg.appendChild(svgElement("circle", {
         cx: x(point.at), cy: y(point.soil), r: 3.5, class: "soil-point"
       }));
     });
 
-    const labelCount = Math.min(4, history.length);
+    const labelCount = Math.min(4, visible.length);
     for (let index = 0; index < labelCount; index += 1) {
       const pointIndex = labelCount === 1
-        ? history.length - 1
-        : Math.round((index / (labelCount - 1)) * (history.length - 1));
-      const point = history[pointIndex];
+        ? visible.length - 1
+        : Math.round((index / (labelCount - 1)) * (visible.length - 1));
+      const point = visible[pointIndex];
       svg.appendChild(svgElement("text", {
         x: x(point.at),
         y: height - 7,
-        "text-anchor": pointIndex === 0 ? "start" : pointIndex === history.length - 1 ? "end" : "middle",
+        "text-anchor": pointIndex === 0 ? "start" : pointIndex === visible.length - 1 ? "end" : "middle",
         class: "chart-time"
       }, new Date(point.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })));
     }
@@ -222,70 +227,102 @@
     chart.replaceChildren(svg);
   }
 
-  function handleMessage(payload) {
-    let data;
+  async function fetchLatest() {
     try {
-      data = JSON.parse(payload.toString());
+      const res = await fetch(`${API_BASE}/latest`, { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const payload = await res.json();
+      updateConfigStatus(payload);
+
+      if (!payload.telemetry) {
+        setConnection("connecting", "Waiting for telemetry");
+        return;
+      }
+
+      const ageMs = Date.now() - Date.parse(payload.telemetry.timestamp);
+      const isStale = payload.stale || !Number.isFinite(ageMs) || ageMs > SENSOR_STALE_MS;
+      if (isStale) {
+        setConnection("offline", "No recent data");
+        updateReadings({ ...payload.telemetry, node1_online: false, node2_online: false });
+      } else {
+        setConnection("online", "Online");
+        updateReadings(payload.telemetry);
+      }
     } catch (error) {
-      console.warn("Ignored invalid gateway telemetry JSON:", error);
-      return;
+      console.error("Failed to fetch latest telemetry:", error);
+      setConnection("offline", "Backend unreachable");
     }
-    if (!data || typeof data !== "object" || Array.isArray(data)) {
-      console.warn("Ignored gateway telemetry with an unexpected shape");
-      return;
-    }
-
-    latest = data;
-    lastMessageAt = Date.now();
-    updateReadings(data, lastMessageAt);
-    if (client.connected) setConnection("online", "Online");
   }
 
-  if (!window.mqtt) {
-    setConnection("offline", "MQTT library unavailable");
-    console.error("MQTT.js failed to load; check the network connection or CDN access.");
-    return;
+  async function fetchHistory() {
+    try {
+      const res = await fetch(`${API_BASE}/history?hours=${HISTORY_HOURS}&intervalSec=60`, {
+        cache: "no-store"
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const payload = await res.json();
+      history = (payload.points || [])
+        .map((point) => ({
+          at: Date.parse(point.timestamp),
+          soil: point.soil_pct,
+          target: usable(point.target_soil_pct, 0, 100) ? point.target_soil_pct : null
+        }))
+        .filter((point) => isNumber(point.at) && usable(point.soil, 0, 100));
+      drawChart();
+    } catch (error) {
+      console.error("Failed to fetch telemetry history:", error);
+    }
   }
 
-  const client = window.mqtt.connect(BROKER_URL, {
-    clientId: `smart-chili-dashboard-${Math.random().toString(16).slice(2, 10)}`,
-    clean: true,
-    connectTimeout: 8000,
-    keepalive: 30,
-    reconnectPeriod: 3000
+  targetInput.addEventListener("input", () => {
+    configDirty = true;
+  });
+  enabledInput.addEventListener("change", () => {
+    configDirty = true;
   });
 
-  client.on("connect", () => {
-    setConnection("connecting", "Waiting for data");
-    client.subscribe(TELEMETRY_TOPIC, { qos: 0 }, (error) => {
-      if (error) {
-        console.error("Could not subscribe to gateway telemetry:", error);
-        setConnection("offline", "Subscribe failed");
-      }
-    });
-  });
-  client.on("message", (topic, payload) => {
-    if (topic === TELEMETRY_TOPIC) handleMessage(payload);
-  });
-  client.on("reconnect", () => setConnection("connecting", "Reconnecting"));
-  client.on("offline", () => setConnection("offline", "Offline"));
-  client.on("close", () => setConnection("offline", "Disconnected"));
-  client.on("error", (error) => {
-    console.error("MQTT connection error:", error);
-    setConnection("offline", "Connection error");
-  });
+  configForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const targetSoilPct = Number(targetInput.value);
+    const irrigationEnabled = enabledInput.checked;
 
-  window.setInterval(() => {
-    if (!lastMessageAt) return;
-    if (Date.now() - lastMessageAt > SENSOR_STALE_MS) {
-      setConnection("offline", "No recent data");
-      if (latest) {
-        updateReadings({ ...latest, node1_online: false, node2_online: false }, lastMessageAt, false);
-      }
-    } else if (client.connected) {
-      setConnection("online", "Online");
+    if (!usable(targetSoilPct, 0, 100)) {
+      configFeedback.dataset.state = "error";
+      configFeedback.textContent = "Target soil moisture must be between 0 and 100%.";
+      return;
     }
-  }, 3000);
+
+    saveBtn.disabled = true;
+    configFeedback.dataset.state = "";
+    configFeedback.textContent = "Saving and publishing config…";
+
+    try {
+      const res = await fetch(`${API_BASE}/config`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_soil_pct: targetSoilPct,
+          irrigation_enabled: irrigationEnabled
+        })
+      });
+      const result = await res.json();
+      if (!res.ok) throw new Error(result.error || `HTTP ${res.status}`);
+
+      configDirty = false;
+      configFeedback.dataset.state = "ok";
+      configFeedback.textContent = "Saved to MongoDB and published retained MQTT config.";
+      await fetchLatest();
+    } catch (error) {
+      configFeedback.dataset.state = "error";
+      configFeedback.textContent = `Save failed: ${error.message}`;
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
 
   drawChart();
+  fetchLatest();
+  fetchHistory();
+  window.setInterval(fetchLatest, LATEST_POLL_MS);
+  window.setInterval(fetchHistory, HISTORY_POLL_MS);
 })();

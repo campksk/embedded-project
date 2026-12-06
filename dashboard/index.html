@@ -6,7 +6,6 @@
     <meta name="theme-color" content="#171a18">
     <title>Smart Chili Dashboard</title>
     <link rel="stylesheet" href="./styles.css">
-    <script src="https://unpkg.com/mqtt@5.10.4/dist/mqtt.min.js"></script>
     <script src="./dashboard.js" defer></script>
   </head>
   <body>
@@ -23,7 +22,7 @@
             <p class="subtitle">Live greenhouse overview</p>
           </div>
         </div>
-        <div class="connection-wrap">
+        <div class="connection-wrap" data-state="connecting">
           <span id="connection-dot" class="connection-dot" aria-hidden="true"></span>
           <span id="connection-status" class="connection-status">Connecting</span>
         </div>
@@ -66,16 +65,42 @@
           <strong id="target-value">--</strong>
         </div>
         <div class="status-row">
-          <span>Total Water (this boot)</span>
+          <span>Lifetime Water</span>
           <strong id="water-total">--</strong>
         </div>
+        <div class="status-row">
+          <span>Boot Water (current uptime)</span>
+          <strong id="boot-water-total">--</strong>
+        </div>
+      </section>
+
+      <section class="config-section" aria-labelledby="config-title">
+        <div class="section-heading">
+          <div>
+            <h2 id="config-title">Irrigation Config</h2>
+            <p>Persisted in MongoDB and synced via retained MQTT</p>
+          </div>
+          <span id="config-sync-badge" class="sync-badge" data-state="unknown">--</span>
+        </div>
+        <form id="config-form" class="config-form">
+          <label class="config-field">
+            <span>Target Soil (%)</span>
+            <input id="config-target-input" type="number" min="0" max="100" step="1" value="60" required>
+          </label>
+          <label class="config-toggle">
+            <input id="config-enabled-input" type="checkbox">
+            <span>Irrigation Enabled</span>
+          </label>
+          <button id="config-save-btn" type="submit">Save &amp; Sync</button>
+        </form>
+        <p id="config-feedback" class="config-feedback" aria-live="polite"></p>
       </section>
 
       <section class="history-section" aria-labelledby="history-title">
         <div class="section-heading">
           <div>
             <h2 id="history-title">Soil Moisture History</h2>
-            <p>Recent readings from this dashboard · last 12 hours</p>
+            <p>Recent readings from MongoDB · last 12 hours</p>
           </div>
           <span class="history-range">0–100%</span>
         </div>
@@ -105,7 +130,7 @@
 
       <footer class="footer">
         <span id="last-updated">Last update: waiting for telemetry</span>
-        <span>Read-only dashboard</span>
+        <span id="gateway-label">Backend + MongoDB · GW_01</span>
       </footer>
     </main>
   </body>

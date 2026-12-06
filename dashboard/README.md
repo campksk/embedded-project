@@ -1,21 +1,22 @@
 # Smart Chili Dashboard
 
-A standalone, read-only browser dashboard for the ESP32 gateway. It does not modify or require changes to the firmware.
+Web dashboard for the ESP32 smart irrigation and plant disease monitoring system, served by the Node.js Backend and backed by MongoDB.
 
 ## Run locally
 
-From the repository root, start a static web server:
+1. Configure `backend/.env` from `backend/.env.example` (set `MONGO_URI` and MQTT settings).
+2. Install dependencies and start the backend server:
 
 ```powershell
-py -m http.server 8000 --directory dashboard
+cd backend
+npm install
+npm start
 ```
 
-Open <http://localhost:8000>. The page loads MQTT.js from unpkg and connects to the HiveMQ public broker over secure WebSockets, so the browser needs internet access.
+3. Open <http://localhost:3000>.
 
-## Data source
+## Data flow
 
-The dashboard subscribes to `smartpot/cedt/gateway/telemetry` on `broker.hivemq.com:8884` (WebSocket path `/mqtt`). The gateway publishes to this topic about every five seconds. Soil history is saved in this browser and retained for up to 12 hours; its timestamps are when this page received each reading.
-
-The gateway publishes total measured water since its current boot, not a daily total, so the dashboard labels it accordingly. Plant health confidence and disease class are displayed only when available. Camera images are sent to Discord by the firmware and are not present in the MQTT telemetry feed.
-
-The dashboard subscribes only; it does not publish pump or snapshot commands. This is important because the MQTT broker and topic are public and unauthenticated.
+- The backend ingests live telemetry from `smartpot/cedt/gateway/telemetry` (ignoring retained messages) and stores readings in MongoDB (`telemetry_history` time-series collection and `device_latest_state`).
+- The dashboard polls `GET /api/devices/:gatewayId/latest` every 5 seconds and `GET /api/devices/:gatewayId/history` every 60 seconds.
+- Updating `target_soil_pct` or `irrigation_enabled` calls `PUT /api/devices/:gatewayId/config`, which persists settings in MongoDB (`device_config`) and publishes to `smartpot/cedt/gateway/config` with `qos: 1, retain: true` so the ESP32 syncs upon reboot.

@@ -39,14 +39,15 @@ class GatewayControl {
     Controller controller_;
     bool started_ = false;
 public:
-    GatewayDecision tick(const GatewaySample& s, bool enabled, bool reset = false) {
+    GatewayDecision tick(const GatewaySample& s, bool enabled, bool reset = false, float targetSoil = TARGET_SOIL) {
         const bool fresh = s.soilReceived && s.tankValid &&
             s.nowMs - s.soilSampleMs <= NODE2_CONTROL_STALE_MS &&
             s.nowMs - s.tankSampleMs <= TANK_STALE_MS;
-        const auto preview = calculate(s.soil, s.tank);
+        const auto preview = calculate(s.soil, s.tank, false, targetSoil);
         const bool valid = std::isfinite(s.soil) && s.soil >= 0 && s.soil <= 100 &&
             std::isfinite(s.tank) && s.tank >= 0 && s.tank <= 100 &&
-            std::isfinite(s.totalMl) && s.totalMl >= 0;
+            std::isfinite(s.totalMl) && s.totalMl >= 0 &&
+            std::isfinite(targetSoil) && targetSoil >= 0 && targetSoil <= 100;
         if (!enabled) {
             controller_ = Controller{};
             started_ = false;
@@ -59,7 +60,7 @@ public:
             started_ = true;
         }
         if (reset && fresh && valid && s.tank >= MIN_TANK) controller_.resetFault();
-        auto out = controller_.tick({s.nowMs, s.soil, s.tank, s.totalMl, s.soilSampleMs, fresh});
+        auto out = controller_.tick({s.nowMs, s.soil, s.tank, s.totalMl, s.soilSampleMs, fresh}, targetSoil);
         return {stateName(out.state), out.reason, out.pumpOn, out.doseMl,
                 fresh && valid ? preview.doseMl : 0, fresh && valid ? preview.error : 0, fresh && valid};
     }
