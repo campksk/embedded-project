@@ -10,16 +10,23 @@
 #include "protocol.h"
 #include "flow_meter.h"  // Phase 3: cumulative water and flow rate
 
-// ===== 1. ตั้งค่า WiFi, MQTT และ Discord Webhook =====
-const char* WIFI_SSID       = "YOUR_WIFI_SSID";
-const char* WIFI_PASS       = "YOUR_WIFI_PASSWORD";
+#ifndef WIFI_SSID
+#define WIFI_SSID "YOUR_WIFI_SSID"
+#endif
+
+#ifndef WIFI_PASS
+#define WIFI_PASS "YOUR_WIFI_PASSWORD"
+#endif
+
+#ifndef DISCORD_WEBHOOK_URL
+#define DISCORD_WEBHOOK_URL "YOUR_DISCORD_WEBHOOK_URL";
+#endif
+
+// ===== 1. ตั้งค่า MQTT และ Discord Webhook =====
 const char* MQTT_BROKER     = "broker.hivemq.com";
 const int   MQTT_PORT       = 1883;
 const char* MQTT_TOPIC_DATA = "smartpot/cedt/gateway/telemetry";
 const char* MQTT_TOPIC_CMD  = "smartpot/cedt/gateway/cmd";
-
-// ใส่ URL ของ Discord Webhook (รูปแบบ https://discord.com/api/webhooks/...)
-const char* DISCORD_WEBHOOK_URL = "YOUR_DISCORD_WEBHOOK_URL";
 
 // MAC Address ของ Sensor Node ทั้ง 2 ตัว
 uint8_t node1MAC[] = {0x1C, 0x8F, 0x57, 0xA0, 0xC2, 0xEC}; // Node 1 (ESP32-WROVER-CAM)

@@ -15,9 +15,13 @@
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "model_data.h"
 
+#ifndef WIFI_SSID
+#define WIFI_SSID "YOUR_WIFI_SSID"
+#endif
+
 // ===== 1. ตั้งค่า MAC Address ของ Gateway และชื่อ Wi-Fi เพื่อล็อก Channel =====
 uint8_t gatewayMAC[]          = {0x8C, 0x45, 0x98, 0x90, 0x62, 0xBC}; // MAC ของ ESP32-S3 Gateway
-const char* targetSSID        = "YOUR_WIFI_SSID";                          // ชื่อ Wi-Fi 2.4GHz เดียวกับ Gateway
+const char* targetSSID        = WIFI_SSID;
 const uint8_t fallbackChannel = 1;
 
 // ===== 2. พินกล้อง OV3660 =====

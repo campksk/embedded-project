@@ -6,9 +6,13 @@
 #include <DallasTemperature.h>
 #include "protocol.h"
 
+#ifndef WIFI_SSID
+#define WIFI_SSID "YOUR_WIFI_SSID"
+#endif
+
 // ===== 1. ตั้งค่า MAC Address ของ Gateway และชื่อ Wi-Fi เพื่อล็อก Channel =====
 uint8_t gatewayMAC[]          = {0x8C, 0x45, 0x98, 0x90, 0x62, 0xBC}; // <-- แก้เป็น MAC ของ Gateway
-const char* targetSSID        = "YOUR_WIFI_SSID";                     // <-- ชื่อ Wi-Fi / Hotspot เดียวกับ Gateway
+const char* targetSSID        = WIFI_SSID;                            // <-- ชื่อ Wi-Fi / Hotspot เดียวกับ Gateway
 const uint8_t fallbackChannel = 1;
 
 // ===== 2. ขาเซนเซอร์บน Node 2 =====
