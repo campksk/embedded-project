@@ -1,3 +1,4 @@
+// ===== ไฟล์: ESP32/src/gateway_s3/main.cpp (Gateway: ESP32-S3) =====
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -9,6 +10,7 @@
 #include "protocol.h"
 #include "flow_meter.h"
 #include "gateway_control.h"
+#include "timed_pump_meter.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/queue.h>
@@ -17,6 +19,15 @@
 
 // Safe boot default: stay disarmed until retained MQTT config enables irrigation.
 constexpr bool IRRIGATION_ENABLE_PUMP_DEFAULT = false;
+// Phase 6: explicitly select mode. Never switch automatically on a flow fault.
+constexpr irrigation::DosingMode DOSING_MODE =
+    irrigation::DosingMode::TIMED_PUMP;
+
+constexpr float PUMP_RATE_ML_PER_SEC = 35.0f; // Replace 0 only with the actual calibrated conservative pump rate (ml/s).
+constexpr bool USE_FLOW_SENSOR = DOSING_MODE == irrigation::DosingMode::FLOW_SENSOR;
+static_assert(!IRRIGATION_ENABLE_PUMP_DEFAULT || USE_FLOW_SENSOR ||
+              (PUMP_RATE_ML_PER_SEC > 0 && PUMP_RATE_ML_PER_SEC <= 1000.0f),
+              "Calibrate pump rate before arming TIMED_PUMP");
 
 #ifndef WIFI_SSID
 #define WIFI_SSID "YOUR_WIFI_SSID"
@@ -39,7 +50,7 @@ const char* MQTT_TOPIC_CONFIG = "smartpot/cedt/gateway/config";
 
 // MAC Address ของ Sensor Node ทั้ง 2 ตัว
 uint8_t node1MAC[] = {0x1C, 0x8F, 0x57, 0xA0, 0xC2, 0xEC}; // Node 1 (ESP32-WROVER-CAM)
-uint8_t node2MAC[] = {0x80, 0xB5, 0x4E, 0xC1, 0xB3, 0xF4}; // <-- แก้เป็น MAC ของ Node 2 (ESP32-S3)
+uint8_t node2MAC[] = {0x80, 0xB5, 0x4E, 0xC1, 0xB3, 0xF4}; // Node 2 (ESP32-S3)
 
 // ===== 2. พินอุปกรณ์ที่ต่ออยู่บน Gateway (ESP32-S3) =====
 #define PIN_RELAY_PUMP    6
@@ -96,6 +107,7 @@ struct ControlStatus {
   float flowLpm;
   double sessionMl;
   double totalMl;
+  uint64_t pumpRuntimeMs;
   float soil;
   int soilRaw;
   float tank;
@@ -127,7 +139,7 @@ enum class ControlEvent : uint8_t { CYCLE_STARTED, FAULT };
 struct Event { ControlEvent type; const char* reason; };
 QueueHandle_t node2Queue = nullptr, tankQueue = nullptr, statusQueue = nullptr, eventQueue = nullptr;
 TaskHandle_t controlTaskHandle = nullptr;
-irrigation::GatewayControl controller;
+irrigation::GatewayControl controller(DOSING_MODE, PUMP_RATE_ML_PER_SEC);
 
 // บัฟเฟอร์ประกอบไฟล์ภาพ JPEG จาก Node 1 (สูงสุด 64 KB)
 #define MAX_IMAGE_SIZE 65536
@@ -148,7 +160,11 @@ String pendingDiscordReason      = "";
 volatile uint32_t flowPulseCount = 0;
 // The ISR counter is free-running; never reset it between sessions.
 irrigation::FlowMeter flowMeter(FLOW_CALIB_FACTOR * 60.0);
+irrigation::TimedPumpMeter timedMeter(PUMP_RATE_ML_PER_SEC);
 bool pumpRunning                 = false;
+// Return the counter for the selected mode. Never label estimates as measurements.
+double dosingTotalMl() { return USE_FLOW_SENSOR ? flowMeter.totalMl() : timedMeter.totalMl(); }
+double dosingSessionMl() { return USE_FLOW_SENSOR ? flowMeter.sessionMl() : timedMeter.sessionMl(); }
 unsigned long lastPublishTime    = 0;
 
 void IRAM_ATTR onFlowPulse() { flowPulseCount++; }
@@ -161,20 +177,28 @@ void updateFlowMeter(uint32_t now) {
   flowMeter.update(rawCount, now);
 }
 
+void updateDosingMeter(uint32_t now) {
+  if (USE_FLOW_SENSOR) updateFlowMeter(now);
+  else timedMeter.update(now);
+}
+
 // Only the control task calls this after setup. GPIO and polarity are unchanged.
 void setPump(bool on, bool irrigationEnabled) {
   if (on && !irrigationEnabled) on = false;
   if (on == pumpRunning) return;
   if (on) {
-    updateFlowMeter(millis());
-    flowMeter.beginSession();
+    if (USE_FLOW_SENSOR) {
+      updateFlowMeter(millis());
+      flowMeter.beginSession();
+    }
   }
   digitalWrite(PIN_RELAY_PUMP, RELAY_ACTIVE_LOW ? (on ? LOW : HIGH) : (on ? HIGH : LOW));
   pumpRunning = on;
-  if (!on) {
-    updateFlowMeter(millis());
-    flowMeter.endSession();
-  }
+  const uint32_t switchedMs = millis();
+  if (USE_FLOW_SENSOR) {
+    if (!on) { updateFlowMeter(switchedMs); flowMeter.endSession(); }
+  } else if (on) timedMeter.beginSession(switchedMs);
+  else timedMeter.endSession(switchedMs);
 }
 
 // Keep the original I2C driver and tank geometry; only valid range results
@@ -208,11 +232,11 @@ void controlTask(void*) {
     const bool tankReceived = xQueuePeek(tankQueue, &tank, 0) == pdTRUE;
     const uint32_t now = millis(); // take time after reading snapshots
     const bool node2Online = received && now - soil.receivedMs <= NODE_STALE_MS;
-    updateFlowMeter(now);
+    updateDosingMeter(now);
     const auto cfg = readRuntimeConfig();
     const bool reset = ulTaskNotifyTake(pdTRUE, 0) != 0;
     const auto decision = controller.tick({now, float(soil.soil), tank.pct,
-        flowMeter.totalMl(), soil.receivedMs, tank.sampledMs,
+        dosingTotalMl(), soil.receivedMs, tank.sampledMs,
         received, tankReceived && tank.valid}, cfg.irrigationEnabled, reset, cfg.targetSoilPct);
     setPump(decision.pumpOn, cfg.irrigationEnabled);
     if (strcmp(previousState, decision.state) != 0) {
@@ -226,8 +250,8 @@ void controlTask(void*) {
       }
       previousState = decision.state;
     }
-    const ControlStatus status = {decision, pumpRunning, flowMeter.flowLpm(),
-        flowMeter.sessionMl(), flowMeter.totalMl(),
+    const ControlStatus status = {decision, pumpRunning, USE_FLOW_SENSOR ? flowMeter.flowLpm() : 0.0f,
+        dosingSessionMl(), dosingTotalMl(), timedMeter.totalOnMs(),
         node2Online ? float(soil.soil) : -1.0f,
         node2Online ? soil.raw : -1,
         tankReceived && tank.valid && now - tank.sampledMs <= irrigation::TANK_STALE_MS ? tank.pct : -1.0f,
@@ -448,36 +472,70 @@ void setup() {
   WiFi.mode(WIFI_STA);
   Serial.printf("[INFO] Gateway MAC: %s\n", WiFi.macAddress().c_str());
 
+  // 2. ตั้งค่าขารีเลย์
+  pinMode(PIN_RELAY_PUMP, OUTPUT);
+  setPump(false, false);
+
+  // 3. สแกนบัส I2C ทั้งหมดและเชื่อมต่อ AH172 (VL53L0X @ 0x29)
   // 3. เช็กการเชื่อมต่อ AH172 (0x29) และตั้งค่าความเสถียรของบัส I2C
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
-  Wire.setClock(100000);
+  Wire.setClock(25000);
   Wire.setTimeOut(100);
   delay(50);
 
-  Wire.beginTransmission(AH172_ADDR);
-  if (Wire.endTransmission() == 0) {
+  Serial.printf("[I2C] Scanning bus on SDA=%d, SCL=%d...\n", PIN_I2C_SDA, PIN_I2C_SCL);
+  bool found0x29 = false;
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission(true) == 0) {
+      Serial.printf("[I2C] Found device at 0x%02X\n", addr);
+      if (addr == AH172_ADDR) found0x29 = true;
+    }
+  }
+
+  if (found0x29) {
+    // ทดสอบอ่าน Model ID (0xC0) แบบส่ง STOP ปกติ เทียบกับ Repeated Start
+    Wire.beginTransmission(AH172_ADDR);
+    Wire.write(0xC0);
+    uint8_t errStop = Wire.endTransmission(true);
+    size_t nStop = Wire.requestFrom((uint8_t)AH172_ADDR, (size_t)1, true);
+    uint8_t idStop = (nStop == 1) ? Wire.read() : 0x00;
+
+    Wire.beginTransmission(AH172_ADDR);
+    Wire.write(0xC0);
+    uint8_t errRep = Wire.endTransmission(false);
+    size_t nRep = Wire.requestFrom((uint8_t)AH172_ADDR, (size_t)1, true);
+    uint8_t idRep = (nRep == 1) ? Wire.read() : 0x00;
+
+    Serial.printf("[I2C] Test 0xC0 -> STOP(err=%u, n=%u, id=0x%02X) | REP(err=%u, n=%u, id=0x%02X)\n",
+                  errStop, (unsigned)nStop, idStop, errRep, (unsigned)nRep, idRep);
+
     hasAH172 = lox.begin(AH172_ADDR, false, &Wire);
     if (hasAH172) {
       lox.configSensor(Adafruit_VL53L0X::VL53L0X_SENSE_HIGH_ACCURACY);
-      Serial.println("[OK]   AH172 (VL53L0X) ready on SDA=8, SCL=9");
+      Serial.printf("[OK]   AH172 (VL53L0X) ready on SDA=%d, SCL=%d\n", PIN_I2C_SDA, PIN_I2C_SCL);
     } else {
-      Serial.println("[ERR]  AH172 found at 0x29, but lox.begin() failed");
+      Serial.println("[ERR]  Found 0x29, but lox.begin() failed");
     }
   } else {
     hasAH172 = false;
-    Serial.println("[INFO] AH172 not connected yet (skipping I2C init)");
+    Serial.printf("[WARN] No I2C device found on SDA=%d, SCL=%d\n", PIN_I2C_SDA, PIN_I2C_SCL);
   }
 
   // 4. ตั้งค่าโฟลว์เซนเซอร์
-  pinMode(PIN_FLOW_PULSE, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(PIN_FLOW_PULSE), onFlowPulse, FALLING);
+  if (USE_FLOW_SENSOR) {
+    pinMode(PIN_FLOW_PULSE, INPUT_PULLUP);
+    attachInterrupt(digitalPinToInterrupt(PIN_FLOW_PULSE), onFlowPulse, FALLING);
+  }
+  Serial.printf("[DOSING] %s; rate=%.3f ml/s; armed=%d\n",
+                USE_FLOW_SENSOR ? "FLOW_SENSOR" : "TIMED_PUMP", PUMP_RATE_ML_PER_SEC, int(IRRIGATION_ENABLE_PUMP_DEFAULT));
 
   imgBuffer = (uint8_t*)(psramFound() ? ps_malloc(MAX_IMAGE_SIZE) : malloc(MAX_IMAGE_SIZE));
 
   // Configure MQTT before the first connection attempt.
   mqtt.setServer(MQTT_BROKER, MQTT_PORT);
   mqtt.setCallback(onMqttMessage);
-  if (!mqtt.setBufferSize(1024)) {
+  if (!mqtt.setBufferSize(1536)) {
     Serial.println("[MQTT] Buffer allocation failed");
   }
 
@@ -585,9 +643,33 @@ void loop() {
       doc["disease_class"] = n1.diseaseClass;
       doc["disease_conf"] = n1.diseaseConf;
       doc["node2_online"] = status.node2Online;
-      doc["flow_lpm"] = status.flowLpm;
-      doc["session_water_ml"] = status.sessionMl;
-      doc["total_water_ml"] = status.totalMl;
+      doc["dosing_mode"] = USE_FLOW_SENSOR ? "FLOW_SENSOR" : "TIMED_PUMP";
+      // Configured availability, not a self-test of sensor health.
+      doc["flow_sensor_available"] = USE_FLOW_SENSOR;
+      const bool rateValid = irrigation::validPumpRate(PUMP_RATE_ML_PER_SEC);
+      if (USE_FLOW_SENSOR) {
+        doc["flow_lpm"] = status.flowLpm;
+        doc["session_water_ml"] = status.sessionMl;
+        doc["total_water_ml"] = status.totalMl;
+        doc["estimated_session_water_ml"] = nullptr;
+        doc["estimated_total_water_ml"] = nullptr;
+        doc["pump_rate_ml_s"] = nullptr;
+        doc["pump_runtime_ms"] = nullptr;
+      } else {
+        doc["flow_lpm"] = nullptr;
+        doc["session_water_ml"] = nullptr;
+        doc["total_water_ml"] = nullptr;
+        if (rateValid) {
+          doc["estimated_session_water_ml"] = status.sessionMl;
+          doc["estimated_total_water_ml"] = status.totalMl;
+          doc["pump_rate_ml_s"] = PUMP_RATE_ML_PER_SEC;
+        } else {
+          doc["estimated_session_water_ml"] = nullptr;
+          doc["estimated_total_water_ml"] = nullptr;
+          doc["pump_rate_ml_s"] = nullptr;
+        }
+        doc["pump_runtime_ms"] = status.pumpRuntimeMs;
+      }
       doc["uptime_ms"] = status.nowMs;
       doc["controller_state"] = status.decision.state;
       doc["controller_reason"] = status.decision.reason;
@@ -597,7 +679,7 @@ void loop() {
       doc["moisture_error_pp"] = status.decision.error;
       doc["sensors_fresh"] = status.decision.fresh;
       doc["irrigation_enabled"] = status.irrigationEnabled;
-      char jsonBuf[896];
+      char jsonBuf[1280];
       if (measureJson(doc) < sizeof(jsonBuf)) {
         serializeJson(doc, jsonBuf, sizeof(jsonBuf));
         Serial.printf("[MQTT TX] %s\n", jsonBuf);
