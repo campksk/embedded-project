@@ -56,7 +56,7 @@ uint8_t node2MAC[] = {0x80, 0xB5, 0x4E, 0xC1, 0xB3, 0xF4}; // Node 2 (ESP32-S3)
 #define PIN_I2C_SCL       9
 #define PIN_FLOW_PULSE    12
 #define AH172_ADDR        0x29
-#define RELAY_ACTIVE_LOW  true
+#define RELAY_ACTIVE_LOW  false
 
 // ===== 3. เกณฑ์ควบคุม Closed-Loop และความปลอดภัย =====
 const float TANK_HEIGHT_CM            = 70.0f;
