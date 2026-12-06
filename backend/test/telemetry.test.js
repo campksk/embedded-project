@@ -35,13 +35,34 @@ const BASE_PAYLOAD = {
   irrigation_enabled: false
 };
 
-test("normalizeTelemetry keeps all 25 fields including negative sentinels", () => {
-  const payload = { ...BASE_PAYLOAD, soil_pct: -1, temp_c: -1, disease_class: -1 };
+test("normalizeTelemetry keeps all 31 fields including TIMED_PUMP and negative sentinels", () => {
+  const payload = {
+    ...BASE_PAYLOAD,
+    soil_pct: -1,
+    temp_c: -1,
+    disease_class: -1,
+    dosing_mode: "TIMED_PUMP",
+    flow_sensor_available: false,
+    flow_lpm: null,
+    session_water_ml: null,
+    total_water_ml: null,
+    estimated_session_water_ml: 35,
+    estimated_total_water_ml: 70,
+    pump_rate_ml_s: 35,
+    pump_runtime_ms: 2000
+  };
   const doc = normalizeTelemetry(payload);
-  assert.equal(Object.keys(doc).length, 25);
+  assert.equal(Object.keys(doc).length, 31);
   assert.equal(doc.soil_pct, -1);
   assert.equal(doc.temp_c, -1);
   assert.equal(doc.disease_class, -1);
+  assert.equal(doc.dosing_mode, "TIMED_PUMP");
+  assert.equal(doc.flow_sensor_available, false);
+  assert.equal(doc.total_water_ml, null);
+  assert.equal(doc.estimated_session_water_ml, 35);
+  assert.equal(doc.estimated_total_water_ml, 70);
+  assert.equal(doc.pump_rate_ml_s, 35);
+  assert.equal(doc.pump_runtime_ms, 2000);
 });
 
 test("computeLifetimeWater handles first packet, monotonic increase, and reboot reset", () => {
@@ -79,9 +100,78 @@ test("computeLifetimeWater guards against negative total_water_ml", () => {
 
   const withPrev = computeLifetimeWater(
     { total_water_ml: 40, uptime_ms: 20000, lifetime_water_ml: 140 },
-    { total_water_ml: -5, uptime_ms: 25000 }
+    { total_water_ml: -5, estimated_total_water_ml: 50, uptime_ms: 25000 }
   );
   assert.deepEqual(withPrev, { delta: 0, lifetime_water_ml: 140 });
+});
+
+test("computeLifetimeWater falls back to estimated_total_water_ml in TIMED_PUMP mode", () => {
+  const first = computeLifetimeWater(null, {
+    total_water_ml: null,
+    estimated_total_water_ml: 35,
+    uptime_ms: 10000
+  });
+  assert.deepEqual(first, { delta: 35, lifetime_water_ml: 35 });
+
+  const inc = computeLifetimeWater(
+    {
+      total_water_ml: null,
+      estimated_total_water_ml: 35,
+      uptime_ms: 10000,
+      lifetime_water_ml: 35
+    },
+    {
+      total_water_ml: null,
+      estimated_total_water_ml: 85,
+      uptime_ms: 25000
+    }
+  );
+  assert.deepEqual(inc, { delta: 50, lifetime_water_ml: 85 });
+
+  const reboot = computeLifetimeWater(
+    {
+      total_water_ml: null,
+      estimated_total_water_ml: 85,
+      uptime_ms: 25000,
+      lifetime_water_ml: 85
+    },
+    {
+      total_water_ml: null,
+      estimated_total_water_ml: 20,
+      uptime_ms: 4000
+    }
+  );
+  assert.deepEqual(reboot, { delta: 20, lifetime_water_ml: 105 });
+
+  const uncalibrated = computeLifetimeWater(
+    {
+      total_water_ml: null,
+      estimated_total_water_ml: 20,
+      uptime_ms: 4000,
+      lifetime_water_ml: 105
+    },
+    {
+      total_water_ml: null,
+      estimated_total_water_ml: null,
+      uptime_ms: 9000
+    }
+  );
+  assert.deepEqual(uncalibrated, { delta: 0, lifetime_water_ml: 105 });
+
+  const negEst = computeLifetimeWater(
+    {
+      total_water_ml: null,
+      estimated_total_water_ml: 20,
+      uptime_ms: 4000,
+      lifetime_water_ml: 105
+    },
+    {
+      total_water_ml: null,
+      estimated_total_water_ml: -1,
+      uptime_ms: 9000
+    }
+  );
+  assert.deepEqual(negEst, { delta: 0, lifetime_water_ml: 105 });
 });
 
 test("createTelemetryIngestor updates latest state and appends history across reboot", async () => {
@@ -112,6 +202,48 @@ test("createTelemetryIngestor updates latest state and appends history across re
   assert.equal(historyRows[1].lifetime_water_ml, 90);
   assert.equal(historyRows[2].lifetime_water_ml, 102);
   assert.equal(latestMap.get("GW_01").lifetime_water_ml, 102);
+});
+
+test("createTelemetryIngestor accumulates TIMED_PUMP estimated water across reboot", async () => {
+  const latestMap = new Map();
+  const historyRows = [];
+
+  const deviceLatestState = {
+    async findOne({ gateway_id }) {
+      return latestMap.get(gateway_id) || null;
+    },
+    async updateOne({ gateway_id }, { $set }) {
+      latestMap.set(gateway_id, { ...$set });
+    }
+  };
+  const telemetryHistory = {
+    async insertOne(doc) {
+      historyRows.push(doc);
+    }
+  };
+
+  const timedBase = {
+    ...BASE_PAYLOAD,
+    dosing_mode: "TIMED_PUMP",
+    flow_sensor_available: false,
+    flow_lpm: null,
+    session_water_ml: null,
+    total_water_ml: null,
+    pump_rate_ml_s: 35,
+    pump_runtime_ms: 1000
+  };
+
+  const ingestor = createTelemetryIngestor({ deviceLatestState, telemetryHistory });
+  await ingestor.enqueue({ ...timedBase, estimated_total_water_ml: 35, uptime_ms: 10000 });
+  await ingestor.enqueue({ ...timedBase, estimated_total_water_ml: 70, uptime_ms: 20000 });
+  await ingestor.enqueue({ ...timedBase, estimated_total_water_ml: 15, uptime_ms: 3000 });
+
+  assert.equal(historyRows.length, 3);
+  assert.equal(historyRows[0].lifetime_water_ml, 35);
+  assert.equal(historyRows[1].lifetime_water_ml, 70);
+  assert.equal(historyRows[2].lifetime_water_ml, 85);
+  assert.equal(latestMap.get("GW_01").dosing_mode, "TIMED_PUMP");
+  assert.equal(latestMap.get("GW_01").lifetime_water_ml, 85);
 });
 
 test("buildHistoryPipeline excludes sentinel < 0 values using $$REMOVE", () => {

@@ -1,10 +1,16 @@
-const STRING_FIELDS = ["gateway_id", "controller_state", "controller_reason"];
+const STRING_FIELDS = [
+  "gateway_id",
+  "controller_state",
+  "controller_reason",
+  "dosing_mode"
+];
 const BOOLEAN_FIELDS = [
   "pump_on",
   "node1_online",
   "node2_online",
   "sensors_fresh",
-  "irrigation_enabled"
+  "irrigation_enabled",
+  "flow_sensor_available"
 ];
 const NUMBER_FIELDS = [
   "soil_pct",
@@ -18,6 +24,10 @@ const NUMBER_FIELDS = [
   "flow_lpm",
   "session_water_ml",
   "total_water_ml",
+  "estimated_session_water_ml",
+  "estimated_total_water_ml",
+  "pump_rate_ml_s",
+  "pump_runtime_ms",
   "uptime_ms",
   "soil_raw",
   "target_soil_pct",
@@ -54,25 +64,39 @@ function isNonNegNumber(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
+function resolveWaterCounter(doc) {
+  if (!doc) return null;
+  if (doc.total_water_ml !== null && doc.total_water_ml !== undefined) {
+    return isNonNegNumber(doc.total_water_ml)
+      ? { source: "measured", value: doc.total_water_ml }
+      : null;
+  }
+  if (isNonNegNumber(doc.estimated_total_water_ml)) {
+    return { source: "estimated", value: doc.estimated_total_water_ml };
+  }
+  return null;
+}
+
 export function computeLifetimeWater(prev, incoming) {
   const prevLifetime = prev && isNonNegNumber(prev.lifetime_water_ml) ? prev.lifetime_water_ml : 0;
-  const inTotal = incoming?.total_water_ml;
+  const inCounter = resolveWaterCounter(incoming);
 
-  if (!isNonNegNumber(inTotal)) {
+  if (!inCounter) {
     return { delta: 0, lifetime_water_ml: prevLifetime };
   }
 
+  const prevCounter = resolveWaterCounter(prev);
   const inUptime = incoming?.uptime_ms;
   const canCompare =
-    prev &&
-    isNonNegNumber(prev.total_water_ml) &&
-    isNonNegNumber(prev.uptime_ms) &&
+    prevCounter &&
+    prevCounter.source === inCounter.source &&
+    isNonNegNumber(prev?.uptime_ms) &&
     isNonNegNumber(inUptime);
 
   const delta =
-    canCompare && inTotal >= prev.total_water_ml && inUptime >= prev.uptime_ms
-      ? inTotal - prev.total_water_ml
-      : inTotal;
+    canCompare && inCounter.value >= prevCounter.value && inUptime >= prev.uptime_ms
+      ? inCounter.value - prevCounter.value
+      : inCounter.value;
 
   return {
     delta,

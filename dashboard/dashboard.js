@@ -107,7 +107,11 @@
       typeof data.pump_on === "boolean" ? (data.pump_on ? "ON" : "OFF") : "--";
     el("target-value").textContent = displayPercent(data.target_soil_pct);
     el("water-total").textContent = formatWater(data.lifetime_water_ml);
-    el("boot-water-total").textContent = formatWater(data.total_water_ml);
+    el("boot-water-total").textContent = usable(data.total_water_ml, 0, Number.MAX_SAFE_INTEGER)
+      ? formatWater(data.total_water_ml)
+      : usable(data.estimated_total_water_ml, 0, Number.MAX_SAFE_INTEGER)
+        ? `${formatWater(data.estimated_total_water_ml)} (est.)`
+        : "--";
 
     updatePlantHealth(data);
     const updatedMs = Date.parse(data.timestamp);
