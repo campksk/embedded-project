@@ -4,6 +4,9 @@
 namespace irrigation {
 constexpr uint32_t NODE2_CONTROL_STALE_MS = 15000;
 constexpr uint32_t TANK_STALE_MS = 2500;
+inline int validateSoilPct(int raw, int pct) {
+    return (raw <= 0 || raw >= 4095 || pct < 0 || pct > 100) ? -1 : pct;
+}
 struct GatewaySample {
     uint32_t nowMs;
     float soil;
