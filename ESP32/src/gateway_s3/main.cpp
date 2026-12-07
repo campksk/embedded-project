@@ -18,6 +18,7 @@
 #include <cmath>
 #include <time.h>
 #include "cloud_ca.h"
+#include "remote_ota.h"
 
 // Safe boot: remote request alone cannot arm a physical pump.
 constexpr bool IRRIGATION_ENABLE_PUMP_DEFAULT = false;
@@ -132,11 +133,13 @@ struct ControlStatus {
   float targetSoilPct;
   bool irrigationEnabled;
   uint32_t pumpActivationCount;
+  bool otaInhibited;
 };
 struct RuntimeConfig {
   float targetSoilPct = irrigation::TARGET_SOIL;
   bool irrigationEnabled = IRRIGATION_ENABLE_PUMP_DEFAULT; // remote request
   bool locallyArmed = false;
+  bool otaInhibit = false;
 };
 RuntimeConfig runtimeConfig;
 portMUX_TYPE configMux = portMUX_INITIALIZER_UNLOCKED;
@@ -156,13 +159,21 @@ void writeRuntimeConfig(float targetSoilPct, bool irrigationEnabled) {
 // Only a local serial command can arm; a remote false always disarms.
 void setLocalArming(bool armed) {
   portENTER_CRITICAL(&configMux);
-  runtimeConfig.locallyArmed = armed && runtimeConfig.irrigationEnabled;
+  runtimeConfig.locallyArmed = armed && runtimeConfig.irrigationEnabled && !runtimeConfig.otaInhibit;
+  portEXIT_CRITICAL(&configMux);
+}
+// OTA maintenance is a separate inhibit; cloud enable cannot remove it.
+void setOtaInhibit(bool inhibit) {
+  portENTER_CRITICAL(&configMux);
+  runtimeConfig.otaInhibit = inhibit;
+  runtimeConfig.locallyArmed = false;
   portEXIT_CRITICAL(&configMux);
 }
 enum class ControlEvent : uint8_t { CYCLE_STARTED, FAULT };
 struct Event { ControlEvent type; const char* reason; };
 QueueHandle_t node2Queue = nullptr, tankQueue = nullptr, statusQueue = nullptr, eventQueue = nullptr;
 TaskHandle_t controlTaskHandle = nullptr;
+QueueHandle_t otaRxQueue = nullptr;
 irrigation::GatewayControl controller(DOSING_MODE, PUMP_RATE_ML_PER_SEC);
 
 // บัฟเฟอร์ประกอบไฟล์ภาพ JPEG จาก Node 1 (สูงสุด 64 KB)
@@ -263,7 +274,7 @@ void controlTask(void*) {
     const bool node2Online = received && now - soil.receivedMs <= NODE_STALE_MS;
     updateDosingMeter(now);
     const auto cfg = readRuntimeConfig();
-    const bool enabled = cfg.irrigationEnabled && cfg.locallyArmed;
+    const bool enabled = cfg.irrigationEnabled && cfg.locallyArmed && !cfg.otaInhibit;
     const bool reset = ulTaskNotifyTake(pdTRUE, 0) != 0;
     const auto decision = controller.tick({now, float(soil.soil), tank.pct,
         dosingTotalMl(), soil.receivedMs, tank.sampledMs,
@@ -286,9 +297,100 @@ void controlTask(void*) {
         node2Online ? soil.raw : -1,
         tankReceived && tank.valid && now - tank.sampledMs <= irrigation::TANK_STALE_MS ? tank.pct : -1.0f,
         node2Online ? soil.temp : -1.0f, node2Online, now,
-        cfg.targetSoilPct, cfg.irrigationEnabled,pumpActivationCount};    xQueueOverwrite(statusQueue, &status);
+        cfg.targetSoilPct, cfg.irrigationEnabled, pumpActivationCount, cfg.otaInhibit};
+    xQueueOverwrite(statusQueue, &status);
     vTaskDelayUntil(&wake, pdMS_TO_TICKS(50));
   }
+}
+
+// Remote OTA state belongs to the network loop, never the ESP-NOW callback.
+enum class OtaStage { IDLE, STOPPING, REQUESTING, CONNECTING, READY, WAIT_LOCAL_RELEASE };
+OtaStage otaStage = OtaStage::IDLE;
+uint8_t otaRequest[16] = {}, otaChallenge[16] = {};
+char otaToken[33] = {}, otaFirmware[24] = {}, otaIp[16] = {};
+uint32_t otaStageAt = 0, otaLastSend = 0, otaLastActivity = 0, otaLastSeq = 0;
+bool otaConfirmed = false, otaSent = false;
+const char* otaStageName() {
+  switch (otaStage) {
+    case OtaStage::IDLE: return "IDLE";
+    case OtaStage::STOPPING: return "STOPPING";
+    case OtaStage::REQUESTING: return "REQUESTING";
+    case OtaStage::CONNECTING: return "CONNECTING";
+    case OtaStage::READY: return "READY";
+    default: return "WAIT_LOCAL_RELEASE";
+  }
+}
+void rotateOtaToken() {
+  uint8_t random[16]; remoteota::nonce(random); remoteota::hex(random, otaToken);
+}
+void otaTransition(OtaStage stage, uint32_t now) {
+  otaStage = stage; otaStageAt = now; otaSent = false;
+  if (stage != OtaStage::READY) { otaIp[0] = 0; otaFirmware[0] = 0; }
+  Serial.printf("[OTA] %s\n", otaStageName());
+}
+void requestRemoteOta() {
+  if (otaStage != OtaStage::IDLE || !remoteota::configured() || !otaRxQueue || !controlTaskHandle) {
+    Serial.println("[OTA] request refused: busy, missing key or control task"); return;
+  }
+  // Do not transmit until the control task acknowledges inhibit + pump OFF.
+  setOtaInhibit(true);
+  remoteota::nonce(otaRequest); rotateOtaToken(); otaConfirmed = false; otaLastSeq = 0;
+  otaLastActivity = millis(); otaTransition(OtaStage::STOPPING, otaLastActivity);
+}
+void sendOtaPacket(remoteota::Kind kind, uint32_t now) {
+  auto p = remoteota::make(kind, otaRequest, kind == remoteota::START ? otaChallenge : nullptr);
+  if (remoteota::sign(p)) esp_now_send(node2MAC, reinterpret_cast<const uint8_t*>(&p), sizeof(p));
+  otaLastSend = now; otaSent = true;
+}
+void serviceRemoteOta() {
+  if (!remoteota::configured() || !otaRxQueue) return;
+  if (!otaToken[0]) rotateOtaToken();
+  const uint32_t now = millis();
+  remoteota::Packet p;
+  while (xQueueReceive(otaRxQueue, &p, 0) == pdTRUE) {
+    if (otaStage == OtaStage::IDLE || !remoteota::verify(p) || !remoteota::same(p.request, otaRequest)) continue;
+    if (p.kind == remoteota::CHALLENGE && otaStage == OtaStage::REQUESTING) {
+      memcpy(otaChallenge, p.challenge, sizeof(otaChallenge)); otaConfirmed = true;
+      otaLastActivity = now; otaTransition(OtaStage::CONNECTING, now);
+    } else if (p.kind == remoteota::READY && otaConfirmed &&
+        (otaStage == OtaStage::CONNECTING || otaStage == OtaStage::READY || otaStage == OtaStage::WAIT_LOCAL_RELEASE) &&
+        remoteota::same(p.challenge, otaChallenge) && p.sequence > otaLastSeq &&
+        (p.ip[0] || p.ip[1] || p.ip[2] || p.ip[3]) && memchr(p.firmware, 0, sizeof(p.firmware))) {
+      otaLastSeq = p.sequence; otaLastActivity = now;
+      if (otaStage != OtaStage::READY) otaTransition(OtaStage::READY, now);
+      snprintf(otaIp, sizeof(otaIp), "%u.%u.%u.%u", unsigned(p.ip[0]), unsigned(p.ip[1]), unsigned(p.ip[2]), unsigned(p.ip[3]));
+      memcpy(otaFirmware, p.firmware, sizeof(otaFirmware));
+    }
+  }
+  if (otaStage == OtaStage::STOPPING) {
+    ControlStatus status = {};
+    if (statusQueue && xQueuePeek(statusQueue, &status, 0) == pdTRUE && status.otaInhibited && !status.pumpOn && now - status.nowMs < 1000) {
+      otaTransition(OtaStage::REQUESTING, now);
+    } else if (now - otaStageAt >= 5000) otaTransition(OtaStage::WAIT_LOCAL_RELEASE, now);
+  }
+  if (otaStage == OtaStage::REQUESTING) {
+    if (now - otaStageAt >= 15000) otaTransition(OtaStage::WAIT_LOCAL_RELEASE, now);
+    else if (!otaSent || now - otaLastSend >= 1000) sendOtaPacket(remoteota::REQUEST, now);
+  } else if (otaStage == OtaStage::CONNECTING) {
+    if (now - otaStageAt >= 35000) otaTransition(OtaStage::WAIT_LOCAL_RELEASE, now);
+    else if (!otaSent || (now - otaStageAt < 10000 && now - otaLastSend >= 1000)) sendOtaPacket(remoteota::START, now);
+  } else if (otaStage == OtaStage::READY && now - otaLastActivity >= remoteota::READY_STALE_MS) {
+    // An OTA transfer can block heartbeats. NEVER re-arm just because they stop.
+    otaTransition(OtaStage::WAIT_LOCAL_RELEASE, now);
+  }
+}
+void releaseRemoteOta() {
+  Node2Sample soil = {}; ControlStatus status = {};
+  const uint32_t now = millis();
+  if (otaStage != OtaStage::WAIT_LOCAL_RELEASE || !node2Queue || !statusQueue ||
+      xQueuePeek(node2Queue, &soil, 0) != pdTRUE || xQueuePeek(statusQueue, &status, 0) != pdTRUE ||
+      !status.otaInhibited || status.pumpOn || !status.decision.fresh || now - status.nowMs >= 1000 ||
+      now - soil.receivedMs >= 10000 || int32_t(soil.receivedMs - otaLastActivity) <= 0) {
+    Serial.println("[OTA] release refused: wait for normal fresh Node 2 data and verify update ended"); return;
+  }
+  setOtaInhibit(false); otaConfirmed = false; rotateOtaToken();
+  otaTransition(OtaStage::IDLE, now);
+  Serial.println("[OTA] released; pump remains disarmed until normal local a command");
 }
 
 void requestNode1Snapshot(const String &reason) {
@@ -308,6 +410,11 @@ void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
   if (!sender || !data || len < 1) return;
   const bool fromNode1 = memcmp(sender, node1MAC, 6) == 0;
   const bool fromNode2 = memcmp(sender, node2MAC, 6) == 0;
+  if (fromNode2 && data[0] == remoteota::HEADER && len == sizeof(remoteota::Packet)) {
+    remoteota::Packet p; memcpy(&p, data, sizeof(p));
+    if (otaRxQueue) xQueueSend(otaRxQueue, &p, 0);
+    return;
+  }
   if (fromNode1 && data[0] == HEADER_TELEMETRY && len == sizeof(TelemetryPacket)) {
     TelemetryPacket pkt;
     memcpy(&pkt, data, sizeof(pkt));
@@ -457,6 +564,20 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
   }
 
   if (strcmp(topic, MQTT_TOPIC_CMD) == 0) {
+    // Use an exact command object and a single-use boot/session token. An old
+    // retained MQTT command cannot automatically start a new maintenance session.
+    JsonDocument otaDoc;
+    if (deserializeJson(otaDoc, payload, length) == DeserializationError::Ok && otaDoc.is<JsonObject>()) {
+      const char* command = otaDoc["command"].as<const char*>();
+      if (command && strcmp(command, "OTA_NODE2") == 0) {
+        const char* gw = otaDoc["gateway_id"].as<const char*>();
+        const char* token = otaDoc["request_token"].as<const char*>();
+        if (mqtt.connected() && gw && strcmp(gw, "GW_01") == 0 && token && otaToken[0] &&
+            strcmp(token, otaToken) == 0) requestRemoteOta();
+        else Serial.println("[OTA] rejected: invalid gateway or request token");
+        return;
+      }
+    }
     String msg;
     for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
     if (msg.indexOf("WATER_NOW") >= 0) {
@@ -601,6 +722,8 @@ void setup() {
   tankQueue = xQueueCreate(1, sizeof(TankSample));
   statusQueue = xQueueCreate(1, sizeof(ControlStatus));
   eventQueue = xQueueCreate(8, sizeof(Event));
+  otaRxQueue = xQueueCreate(4, sizeof(remoteota::Packet));
+  if (!otaRxQueue) Serial.println("[OTA] disabled: queue allocation failed");
   if (!node2Queue || !tankQueue || !statusQueue || !eventQueue) {
     Serial.println("[FAULT] Queue allocation failed; pump disabled");
     return;
@@ -642,6 +765,7 @@ void loop() {
   // Network task never owns the pump or flow meter.
   ensureConnections();
   if (mqtt.connected()) mqtt.loop();
+  serviceRemoteOta();
   ControlStatus status = {};
   const bool haveStatus = statusQueue && xQueuePeek(statusQueue, &status, 0) == pdTRUE;
   Event event;
@@ -737,6 +861,19 @@ void loop() {
       doc["moisture_error_pp"] = status.decision.error;
       doc["sensors_fresh"] = status.decision.fresh;
       doc["irrigation_enabled"] = status.irrigationEnabled;
+      doc["node2_ota_status"] = !remoteota::configured() || !otaRxQueue ? "DISABLED" : otaStageName();
+      doc["node2_ota_ip"] = nullptr;
+      doc["node2_ota_port"] = nullptr;
+      doc["node2_firmware_version"] = nullptr;
+      if (otaStage == OtaStage::READY && millis() - otaLastActivity < remoteota::READY_STALE_MS) {
+        doc["node2_ota_ip"] = otaIp;
+        doc["node2_ota_port"] = 3232;
+        doc["node2_firmware_version"] = otaFirmware;
+      }
+      doc["node2_ota_request_token"] = nullptr;
+      if (remoteota::configured() && otaRxQueue && otaStage == OtaStage::IDLE && otaToken[0])
+        doc["node2_ota_request_token"] = otaToken;
+      doc["ota_pump_inhibit"] = status.otaInhibited;
       char jsonBuf[1280];
       if (measureJson(doc) < sizeof(jsonBuf)) {
         serializeJson(doc, jsonBuf, sizeof(jsonBuf));
@@ -752,11 +889,15 @@ void loop() {
       Serial.printf("[INFO] Gateway MAC: %s | Channel: %ld\n", WiFi.macAddress().c_str(), (long)WiFi.channel());
     } else if (cmd == 's') {
       requestNode1Snapshot("ทดสอบถ่ายภาพผ่าน Serial");
+    } else if (cmd == 'o') {
+      requestRemoteOta(); // Local Gateway fallback: no USB access to Node 2.
+    } else if (cmd == 'u') {
+      releaseRemoteOta(); // Operator must verify Node 2 resumed normal mode.
     } else if (cmd == 'a' && controlTaskHandle) {
-      if (mqtt.connected() && readRuntimeConfig().irrigationEnabled) {
+      if (!readRuntimeConfig().otaInhibit && mqtt.connected() && readRuntimeConfig().irrigationEnabled) {
         setLocalArming(true);
         Serial.println("[SAFE] Locally armed; watering may start immediately if soil is dry");
-      } else Serial.println("[SAFE] Arm refused: authenticated MQTT and remote enable required");
+      } else Serial.println("[SAFE] Arm refused: maintenance lock or missing authenticated MQTT/remote enable");
     } else if (cmd == 'd') {
       setLocalArming(false);
       Serial.println("[SAFE] Disarmed");
