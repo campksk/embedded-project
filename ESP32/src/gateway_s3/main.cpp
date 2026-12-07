@@ -16,9 +16,11 @@
 #include <freertos/queue.h>
 #include <cstring>
 #include <cmath>
+#include <time.h>
+#include "cloud_ca.h"
 
-// Safe boot default: stay disarmed until retained MQTT config enables irrigation.
-constexpr bool IRRIGATION_ENABLE_PUMP_DEFAULT = true;
+// Safe boot: remote request alone cannot arm a physical pump.
+constexpr bool IRRIGATION_ENABLE_PUMP_DEFAULT = false;
 // Phase 6: explicitly select mode. Never switch automatically on a flow fault.
 constexpr irrigation::DosingMode DOSING_MODE =
     irrigation::DosingMode::FLOW_SENSOR;
@@ -42,8 +44,21 @@ static_assert(!IRRIGATION_ENABLE_PUMP_DEFAULT || USE_FLOW_SENSOR ||
 #endif
 
 // ===== 1. ตั้งค่า MQTT และ Discord Webhook =====
-const char* MQTT_BROKER       = "broker.hivemq.com";
-const int   MQTT_PORT         = 1883;
+#ifndef MQTT_HOST
+#define MQTT_HOST ""
+#endif
+#ifndef MQTT_USERNAME
+#define MQTT_USERNAME ""
+#endif
+#ifndef MQTT_PASSWORD
+#define MQTT_PASSWORD ""
+#endif
+const char* MQTT_BROKER       = MQTT_HOST;
+const int   MQTT_PORT         = 8883;
+static bool cloudClockReady() { return time(nullptr) >= 1704067200; }
+static bool mqttConfigured() {
+  return MQTT_BROKER[0] && MQTT_USERNAME[0] && MQTT_PASSWORD[0] && MQTT_ROOT_CA[0];
+}
 const char* MQTT_TOPIC_DATA   = "smartpot/cedt/gateway/telemetry";
 const char* MQTT_TOPIC_CMD    = "smartpot/cedt/gateway/cmd";
 const char* MQTT_TOPIC_CONFIG = "smartpot/cedt/gateway/config";
@@ -67,7 +82,7 @@ const unsigned long NODE_STALE_MS     = 30000;   // ถือว่าข้อ�
 
 // ===== ออบเจกต์และตัวแปรสถานะ =====
 Adafruit_VL53L0X lox = Adafruit_VL53L0X();
-WiFiClient wifiClient;
+WiFiClientSecure wifiClient;
 PubSubClient mqtt(wifiClient);
 
 bool hasAH172 = false;
@@ -119,7 +134,8 @@ struct ControlStatus {
 };
 struct RuntimeConfig {
   float targetSoilPct = irrigation::TARGET_SOIL;
-  bool irrigationEnabled = IRRIGATION_ENABLE_PUMP_DEFAULT;
+  bool irrigationEnabled = IRRIGATION_ENABLE_PUMP_DEFAULT; // remote request
+  bool locallyArmed = false;
 };
 RuntimeConfig runtimeConfig;
 portMUX_TYPE configMux = portMUX_INITIALIZER_UNLOCKED;
@@ -133,6 +149,13 @@ void writeRuntimeConfig(float targetSoilPct, bool irrigationEnabled) {
   portENTER_CRITICAL(&configMux);
   runtimeConfig.targetSoilPct = targetSoilPct;
   runtimeConfig.irrigationEnabled = irrigationEnabled;
+  if (!irrigationEnabled) runtimeConfig.locallyArmed = false;
+  portEXIT_CRITICAL(&configMux);
+}
+// Only a local serial command can arm; a remote false always disarms.
+void setLocalArming(bool armed) {
+  portENTER_CRITICAL(&configMux);
+  runtimeConfig.locallyArmed = armed && runtimeConfig.irrigationEnabled;
   portEXIT_CRITICAL(&configMux);
 }
 enum class ControlEvent : uint8_t { CYCLE_STARTED, FAULT };
@@ -234,11 +257,12 @@ void controlTask(void*) {
     const bool node2Online = received && now - soil.receivedMs <= NODE_STALE_MS;
     updateDosingMeter(now);
     const auto cfg = readRuntimeConfig();
+    const bool enabled = cfg.irrigationEnabled && cfg.locallyArmed;
     const bool reset = ulTaskNotifyTake(pdTRUE, 0) != 0;
     const auto decision = controller.tick({now, float(soil.soil), tank.pct,
         dosingTotalMl(), soil.receivedMs, tank.sampledMs,
-        received, tankReceived && tank.valid}, cfg.irrigationEnabled, reset, cfg.targetSoilPct);
-    setPump(decision.pumpOn, cfg.irrigationEnabled);
+        received, tankReceived && tank.valid}, enabled, reset, cfg.targetSoilPct);
+    setPump(decision.pumpOn, enabled);
     if (strcmp(previousState, decision.state) != 0) {
       if (strcmp(decision.state, "FAULT") == 0) {
         const Event event = {ControlEvent::FAULT, decision.reason};
@@ -256,7 +280,7 @@ void controlTask(void*) {
         node2Online ? soil.raw : -1,
         tankReceived && tank.valid && now - tank.sampledMs <= irrigation::TANK_STALE_MS ? tank.pct : -1.0f,
         node2Online ? soil.temp : -1.0f, node2Online, now,
-        cfg.targetSoilPct, cfg.irrigationEnabled};
+        cfg.targetSoilPct, enabled};
     xQueueOverwrite(statusQueue, &status);
     vTaskDelayUntil(&wake, pdMS_TO_TICKS(50));
   }
@@ -343,11 +367,16 @@ void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
 // ===== ส่งแจ้งเตือน + แนบรูปภาพเข้า Discord Webhook =====
 void sendDiscordWithImage(const String &message, const uint8_t *jpgData, size_t jpgLen) {
   String url = String(DISCORD_WEBHOOK_URL);
-  if (!url.startsWith("https://discord.com")) return;
+  if (!url.startsWith("https://discord.com/")) return;
+  if (!DISCORD_ROOT_CA[0] || !cloudClockReady()) {
+    Serial.println("[DISCORD] skipped: trusted CA or clock unavailable");
+    return;
+  }
 
   String path = url.substring(String("https://discord.com").length());
   WiFiClientSecure client;
-  client.setInsecure();
+  client.setCACert(DISCORD_ROOT_CA);
+  client.setHandshakeTimeout(8);
 
   if (!client.connect("discord.com", 443)) {
     Serial.println("[DISCORD] Connection failed");
@@ -404,10 +433,8 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
       Serial.println("[MQTT] Invalid config JSON");
       return;
     }
-    if (doc["gateway_id"].is<const char*>()) {
-      const char* gw = doc["gateway_id"];
-      if (!gw || strcmp(gw, "GW_01") != 0) return;
-    }
+    const char* gw = doc["gateway_id"].as<const char*>();
+    if (!gw || strcmp(gw, "GW_01") != 0) return;
     RuntimeConfig next = readRuntimeConfig();
     if (doc["target_soil_pct"].is<float>()) {
       const float target = doc["target_soil_pct"].as<float>();
@@ -419,7 +446,7 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
       next.irrigationEnabled = doc["irrigation_enabled"].as<bool>();
     }
     writeRuntimeConfig(next.targetSoilPct, next.irrigationEnabled);
-    Serial.printf("[MQTT] Config synced: target=%.1f%% enabled=%s\n",
+    Serial.printf("[MQTT] Config received: target=%.1f%% requested=%s; local arm required\n",
                   next.targetSoilPct, next.irrigationEnabled ? "true" : "false");
     return;
   }
@@ -428,7 +455,7 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
     String msg;
     for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
     if (msg.indexOf("WATER_NOW") >= 0) {
-      // Public MQTT is not an authenticated actuator command channel.
+      // Never bypass the local closed-loop safety logic.
       Serial.println("[MQTT] WATER_NOW rejected; automatic controller only");
     } else if (msg.indexOf("SNAP_NOW") >= 0) {
       requestNode1Snapshot("สั่งถ่ายภาพอัปเดตผ่าน Dashboard");
@@ -439,6 +466,8 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
 void ensureConnections() {
   static uint32_t lastWiFiAttempt = 0, lastMqttAttempt = 0;
   static bool wifiAttempted = false, mqttAttempted = false;
+  static bool clockStarted = false;
+  static uint32_t lastClockLog = 0;
   const uint32_t now = millis();
   if (WiFi.status() != WL_CONNECTED) {
     if (!wifiAttempted || now - lastWiFiAttempt >= 10000) {
@@ -448,14 +477,29 @@ void ensureConnections() {
     }
     return;
   }
+  // Start SNTP asynchronously on network task; never block control task.
+  if (!clockStarted) {
+    configTime(0, 0, "pool.ntp.org", "time.google.com");
+    clockStarted = true;
+  }
+  if (!mqttConfigured()) return;
+  if (!cloudClockReady()) {
+    if (now - lastClockLog >= 10000) {
+      lastClockLog = now;
+      Serial.println("[MQTT] Waiting for SNTP clock before TLS");
+    }
+    return;
+  }
   if (!mqtt.connected() && (!mqttAttempted || now - lastMqttAttempt >= 5000)) {
     mqttAttempted = true;
     lastMqttAttempt = now;
     String clientId = "SmartPot-GW-" + String((uint32_t)ESP.getEfuseMac(), HEX);
-    if (mqtt.connect(clientId.c_str())) {
+    if (mqtt.connect(clientId.c_str(), MQTT_USERNAME, MQTT_PASSWORD)) {
       mqtt.subscribe(MQTT_TOPIC_CMD);
       mqtt.subscribe(MQTT_TOPIC_CONFIG);
-      Serial.println("[MQTT] Connected to broker");
+      Serial.println("[MQTT] TLS + authentication connected");
+    } else {
+      Serial.printf("[MQTT] TLS/auth connection failed; state=%d\n", mqtt.state());
     }
   }
 }
@@ -533,7 +577,15 @@ void setup() {
   imgBuffer = (uint8_t*)(psramFound() ? ps_malloc(MAX_IMAGE_SIZE) : malloc(MAX_IMAGE_SIZE));
 
   // Configure MQTT before the first connection attempt.
-  mqtt.setServer(MQTT_BROKER, MQTT_PORT);
+  if (mqttConfigured()) {
+    wifiClient.setCACert(MQTT_ROOT_CA);
+    wifiClient.setHandshakeTimeout(8);
+    mqtt.setServer(MQTT_BROKER, MQTT_PORT);
+    mqtt.setSocketTimeout(5);
+  } else {
+    Serial.println("[MQTT] Disabled: missing host, credentials or CA; no plaintext fallback");
+  }
+  Serial.println("[SAFE] Local serial a=arm after remote enable; d=disarm; use physical emergency stop");
   mqtt.setCallback(onMqttMessage);
   if (!mqtt.setBufferSize(1536)) {
     Serial.println("[MQTT] Buffer allocation failed");
@@ -694,6 +746,14 @@ void loop() {
       Serial.printf("[INFO] Gateway MAC: %s | Channel: %ld\n", WiFi.macAddress().c_str(), (long)WiFi.channel());
     } else if (cmd == 's') {
       requestNode1Snapshot("ทดสอบถ่ายภาพผ่าน Serial");
+    } else if (cmd == 'a' && controlTaskHandle) {
+      if (mqtt.connected() && readRuntimeConfig().irrigationEnabled) {
+        setLocalArming(true);
+        Serial.println("[SAFE] Locally armed; watering may start immediately if soil is dry");
+      } else Serial.println("[SAFE] Arm refused: authenticated MQTT and remote enable required");
+    } else if (cmd == 'd') {
+      setLocalArming(false);
+      Serial.println("[SAFE] Disarmed");
     } else if (cmd == 'r' && controlTaskHandle) {
       // Local reset only; inspect equipment before requesting a restart.
       xTaskNotifyGive(controlTaskHandle);

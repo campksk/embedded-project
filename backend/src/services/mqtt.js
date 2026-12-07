@@ -1,16 +1,14 @@
 import mqtt from "mqtt";
+import { secureMqttOptions } from "./mqttSecurity.js";
 
 export function createMqttService(config, onTelemetry) {
   const options = {
     clientId: `smart-chili-backend-${Math.random().toString(16).slice(2, 10)}`,
     clean: true,
     reconnectPeriod: 3000,
-    connectTimeout: 10000
+    connectTimeout: 10000,
+    ...secureMqttOptions(config)
   };
-  if (config.mqttUsername) {
-    options.username = config.mqttUsername;
-    options.password = config.mqttPassword;
-  }
 
   const client = mqtt.connect(config.mqttBrokerUrl, options);
 

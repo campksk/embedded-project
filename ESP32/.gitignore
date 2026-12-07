@@ -1,3 +1,6 @@
 .pio
 .vscode/
 .env
+include/cloud_ca_local.h
+.env.*
+!.env.example
