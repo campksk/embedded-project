@@ -18,10 +18,10 @@
 #include <cmath>
 
 // Safe boot default: stay disarmed until retained MQTT config enables irrigation.
-constexpr bool IRRIGATION_ENABLE_PUMP_DEFAULT = false;
+constexpr bool IRRIGATION_ENABLE_PUMP_DEFAULT = true;
 // Phase 6: explicitly select mode. Never switch automatically on a flow fault.
 constexpr irrigation::DosingMode DOSING_MODE =
-    irrigation::DosingMode::TIMED_PUMP;
+    irrigation::DosingMode::FLOW_SENSOR;
 
 constexpr float PUMP_RATE_ML_PER_SEC = 35.0f; // Replace 0 only with the actual calibrated conservative pump rate (ml/s).
 constexpr bool USE_FLOW_SENSOR = DOSING_MODE == irrigation::DosingMode::FLOW_SENSOR;
