@@ -2,6 +2,10 @@
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
+#include <ArduinoOTA.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <cstring>
 #include <OneWire.h>
 #include <DallasTemperature.h>
 #include "protocol.h"
@@ -9,6 +13,68 @@
 #ifndef WIFI_SSID
 #define WIFI_SSID "YOUR_WIFI_SSID"
 #endif
+
+#ifndef WIFI_PASS
+#define WIFI_PASS "YOUR_WIFI_PASSWORD"
+#endif
+#ifndef OTA_PASSWORD
+#define OTA_PASSWORD ""
+#endif
+
+// Change to E6-v2 for the OTA demonstration, then build again.
+constexpr const char* NODE2_FW_VERSION = "E6-v1";
+
+// Enter maintenance only from local Serial ('o'). Normal ESP-NOW is unchanged.
+// Disconnect pump power at Gateway before entering this mode.
+void enterOtaMaintenance() {
+  if (std::strlen(OTA_PASSWORD) < 12) {
+    Serial.println("[OTA] Set OTA_PASSWORD (at least 12 characters) in ESP32/.env first");
+    return;
+  }
+  const esp_partition_t* slot0 = esp_partition_find_first(
+      ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, nullptr);
+  const esp_partition_t* slot1 = esp_partition_find_first(
+      ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, nullptr);
+  const esp_partition_t* otaData = esp_partition_find_first(
+      ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, nullptr);
+  if (!slot0 || !slot1 || !otaData || !esp_ota_get_next_update_partition(nullptr)) {
+    Serial.println("[OTA] No compatible OTA partition table; USB flash required");
+    return;
+  }
+  Serial.println("[OTA] Maintenance: sensor telemetry paused");
+  esp_now_deinit();
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  const uint32_t start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000UL) delay(100);
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[OTA] Wi-Fi failed; restarting normal mode");
+    ESP.restart();
+    return;
+  }
+  ArduinoOTA.setHostname("smartchili-node2");
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+  ArduinoOTA.setRebootOnSuccess(true);
+  ArduinoOTA.onStart([]() { Serial.println("[OTA] START"); });
+  ArduinoOTA.onEnd([]() { Serial.println("[OTA] SUCCESS; rebooting"); });
+  ArduinoOTA.onError([](ota_error_t error) {
+    Serial.printf("[OTA] ERROR %u\n", static_cast<unsigned>(error));
+  });
+  ArduinoOTA.begin();
+  Serial.printf("[OTA] READY IP: %s | Firmware: %s\n",
+                WiFi.localIP().toString().c_str(), NODE2_FW_VERSION);
+  Serial.println("[OTA] 5-minute maintenance window; press r to cancel");
+  const uint32_t readyAt = millis();
+  // handle() may block during the transfer; never interrupt it mid-flash.
+  while (millis() - readyAt < 300000UL && WiFi.status() == WL_CONNECTED) {
+    if (Serial.available() && Serial.read() == 'r') break;
+    ArduinoOTA.handle();
+    delay(10);
+  }
+  ArduinoOTA.end();
+  Serial.println("[OTA] Maintenance ended; restarting normal mode");
+  ESP.restart();
+}
 
 // ===== 1. ตั้งค่า MAC Address ของ Gateway และชื่อ Wi-Fi เพื่อล็อก Channel =====
 uint8_t gatewayMAC[]          = {0x8C, 0x45, 0x98, 0x90, 0x62, 0xBC}; // <-- แก้เป็น MAC ของ Gateway
@@ -99,6 +165,8 @@ void setup() {
   Serial.begin(115200);
   delay(2500);
   Serial.println("\n=== Smart Pot: Node 2 (Soil + Temp) ===");
+  Serial.printf("[FW] %s\n", NODE2_FW_VERSION);
+  Serial.println("[INFO] Serial o = OTA maintenance (pump power must be disconnected)");
 
   analogReadResolution(12);
   pinMode(PIN_SOIL_ADC, INPUT);
@@ -142,6 +210,8 @@ void loop() {
                     WiFi.macAddress().c_str(), activeChannel);
     } else if (cmd == 's') {
       sendNode2Telemetry();
+    } else if (cmd == 'o') {
+      enterOtaMaintenance();
     }
   }
 
