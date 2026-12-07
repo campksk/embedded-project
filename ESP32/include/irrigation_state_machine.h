@@ -91,15 +91,16 @@ public:
     explicit Controller(DosingMode mode = DosingMode::FLOW_SENSOR, float rate = 0)
         : mode_(mode), rate_(rate) {}
     State state() const { return state_; }
-    Output tick(const Input& in) {
+    Output tick(const Input& in, float targetSoil = TARGET_SOIL) {
         if (state_ == State::FAULT) return output();
         if (mode_ == DosingMode::TIMED_PUMP && !validPumpRate(rate_))
             return fault("TIMED_UNCALIBRATED");
         if (!in.sensorsFresh) return fault("STALE_SENSOR");
-        auto d = calculate(in.soil, in.tank, state_ != State::IDLE);
+        auto d = calculate(in.soil, in.tank, state_ != State::IDLE, targetSoil);
         if (!std::isfinite(in.totalMl) || in.totalMl < 0 ||
             !std::isfinite(in.soil) || in.soil < 0 || in.soil > 100 ||
-            !std::isfinite(in.tank) || in.tank < 0 || in.tank > 100)
+            !std::isfinite(in.tank) || in.tank < 0 || in.tank > 100 ||
+            !std::isfinite(targetSoil) || targetSoil < 0 || targetSoil > 100)
             return fault("INVALID_SENSOR");
         if (in.tank < MIN_TANK) return fault("LOW_WATER");
         if (state_ != State::IDLE && in.totalMl < lastTotalMl_)
@@ -128,7 +129,7 @@ public:
             if ((mode_ == DosingMode::TIMED_PUMP && in.nowMs - since_ >= plannedMs_) ||
                 in.totalMl - pulseStartMl_ >= doseMl_ ||
                 in.totalMl - cycleStartMl_ >= MAX_CYCLE_ML ||
-                in.soil >= TARGET_SOIL) {
+                in.soil >= targetSoil) {
                 state_ = State::SOAKING;
                 since_ = in.nowMs;
                 reason_ = "WAIT_SOAK";
@@ -142,7 +143,7 @@ public:
             uint32_t elapsed = in.nowMs - since_;
             if (elapsed < SOAK_MS) break;
             if (in.nowMs - in.soilSampleMs > elapsed - SOAK_MS) break;
-            if (in.soil >= TARGET_SOIL) {
+            if (in.soil >= targetSoil) {
                 state_ = State::IDLE;
                 doseMl_ = 0;
                 reason_ = "TARGET_REACHED";

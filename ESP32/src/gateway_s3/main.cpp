@@ -15,16 +15,17 @@
 #include <freertos/task.h>
 #include <freertos/queue.h>
 #include <cstring>
+#include <cmath>
 
-// Keep disabled until calibration and supervised hardware safety tests pass. Pull requset???
-constexpr bool IRRIGATION_ENABLE_PUMP = false;
+// Safe boot default: stay disarmed until retained MQTT config enables irrigation.
+constexpr bool IRRIGATION_ENABLE_PUMP_DEFAULT = false;
 // Phase 6: explicitly select mode. Never switch automatically on a flow fault.
 constexpr irrigation::DosingMode DOSING_MODE =
     irrigation::DosingMode::TIMED_PUMP;
 
 constexpr float PUMP_RATE_ML_PER_SEC = 35.0f; // Replace 0 only with the actual calibrated conservative pump rate (ml/s).
 constexpr bool USE_FLOW_SENSOR = DOSING_MODE == irrigation::DosingMode::FLOW_SENSOR;
-static_assert(!IRRIGATION_ENABLE_PUMP || USE_FLOW_SENSOR ||
+static_assert(!IRRIGATION_ENABLE_PUMP_DEFAULT || USE_FLOW_SENSOR ||
               (PUMP_RATE_ML_PER_SEC > 0 && PUMP_RATE_ML_PER_SEC <= 1000.0f),
               "Calibrate pump rate before arming TIMED_PUMP");
 
@@ -41,10 +42,11 @@ static_assert(!IRRIGATION_ENABLE_PUMP || USE_FLOW_SENSOR ||
 #endif
 
 // ===== 1. ตั้งค่า MQTT และ Discord Webhook =====
-const char* MQTT_BROKER     = "broker.hivemq.com";
-const int   MQTT_PORT       = 1883;
-const char* MQTT_TOPIC_DATA = "smartpot/cedt/gateway/telemetry";
-const char* MQTT_TOPIC_CMD  = "smartpot/cedt/gateway/cmd";
+const char* MQTT_BROKER       = "broker.hivemq.com";
+const int   MQTT_PORT         = 1883;
+const char* MQTT_TOPIC_DATA   = "smartpot/cedt/gateway/telemetry";
+const char* MQTT_TOPIC_CMD    = "smartpot/cedt/gateway/cmd";
+const char* MQTT_TOPIC_CONFIG = "smartpot/cedt/gateway/config";
 
 // MAC Address ของ Sensor Node ทั้ง 2 ตัว
 uint8_t node1MAC[] = {0x1C, 0x8F, 0x57, 0xA0, 0xC2, 0xEC}; // Node 1 (ESP32-WROVER-CAM)
@@ -112,7 +114,27 @@ struct ControlStatus {
   float temp;
   bool node2Online;
   uint32_t nowMs;
+  float targetSoilPct;
+  bool irrigationEnabled;
 };
+struct RuntimeConfig {
+  float targetSoilPct = irrigation::TARGET_SOIL;
+  bool irrigationEnabled = IRRIGATION_ENABLE_PUMP_DEFAULT;
+};
+RuntimeConfig runtimeConfig;
+portMUX_TYPE configMux = portMUX_INITIALIZER_UNLOCKED;
+RuntimeConfig readRuntimeConfig() {
+  portENTER_CRITICAL(&configMux);
+  const RuntimeConfig cfg = runtimeConfig;
+  portEXIT_CRITICAL(&configMux);
+  return cfg;
+}
+void writeRuntimeConfig(float targetSoilPct, bool irrigationEnabled) {
+  portENTER_CRITICAL(&configMux);
+  runtimeConfig.targetSoilPct = targetSoilPct;
+  runtimeConfig.irrigationEnabled = irrigationEnabled;
+  portEXIT_CRITICAL(&configMux);
+}
 enum class ControlEvent : uint8_t { CYCLE_STARTED, FAULT };
 struct Event { ControlEvent type; const char* reason; };
 QueueHandle_t node2Queue = nullptr, tankQueue = nullptr, statusQueue = nullptr, eventQueue = nullptr;
@@ -161,8 +183,8 @@ void updateDosingMeter(uint32_t now) {
 }
 
 // Only the control task calls this after setup. GPIO and polarity are unchanged.
-void setPump(bool on) {
-  if (on && !IRRIGATION_ENABLE_PUMP) on = false;
+void setPump(bool on, bool irrigationEnabled) {
+  if (on && !irrigationEnabled) on = false;
   if (on == pumpRunning) return;
   if (on) {
     if (USE_FLOW_SENSOR) {
@@ -211,11 +233,12 @@ void controlTask(void*) {
     const uint32_t now = millis(); // take time after reading snapshots
     const bool node2Online = received && now - soil.receivedMs <= NODE_STALE_MS;
     updateDosingMeter(now);
+    const auto cfg = readRuntimeConfig();
     const bool reset = ulTaskNotifyTake(pdTRUE, 0) != 0;
     const auto decision = controller.tick({now, float(soil.soil), tank.pct,
         dosingTotalMl(), soil.receivedMs, tank.sampledMs,
-        received, tankReceived && tank.valid}, IRRIGATION_ENABLE_PUMP, reset);
-    setPump(decision.pumpOn);
+        received, tankReceived && tank.valid}, cfg.irrigationEnabled, reset, cfg.targetSoilPct);
+    setPump(decision.pumpOn, cfg.irrigationEnabled);
     if (strcmp(previousState, decision.state) != 0) {
       if (strcmp(decision.state, "FAULT") == 0) {
         const Event event = {ControlEvent::FAULT, decision.reason};
@@ -232,7 +255,8 @@ void controlTask(void*) {
         node2Online ? float(soil.soil) : -1.0f,
         node2Online ? soil.raw : -1,
         tankReceived && tank.valid && now - tank.sampledMs <= irrigation::TANK_STALE_MS ? tank.pct : -1.0f,
-        node2Online ? soil.temp : -1.0f, node2Online, now};
+        node2Online ? soil.temp : -1.0f, node2Online, now,
+        cfg.targetSoilPct, cfg.irrigationEnabled};
     xQueueOverwrite(statusQueue, &status);
     vTaskDelayUntil(&wake, pdMS_TO_TICKS(50));
   }
@@ -371,15 +395,44 @@ void sendDiscordWithImage(const String &message, const uint8_t *jpgData, size_t 
   Serial.println("[DISCORD] Request sent; HTTP delivery not verified");
 }
 
-// ===== รับคำสั่งควบคุมระยะไกลจาก Dashboard ผ่าน MQTT =====
+// ===== รับคำสั่งและ Config ระยะไกลผ่าน MQTT =====
 void onMqttMessage(char* topic, byte* payload, unsigned int length) {
-  String msg;
-  for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
-  if (msg.indexOf("WATER_NOW") >= 0) {
-    // Public MQTT is not an authenticated actuator command channel.
-    Serial.println("[MQTT] WATER_NOW rejected; automatic controller only");
-  } else if (msg.indexOf("SNAP_NOW") >= 0) {
-    requestNode1Snapshot("สั่งถ่ายภาพอัปเดตผ่าน Dashboard");
+  if (!topic || !payload) return;
+  if (strcmp(topic, MQTT_TOPIC_CONFIG) == 0) {
+    JsonDocument doc;
+    if (deserializeJson(doc, payload, length) != DeserializationError::Ok) {
+      Serial.println("[MQTT] Invalid config JSON");
+      return;
+    }
+    if (doc["gateway_id"].is<const char*>()) {
+      const char* gw = doc["gateway_id"];
+      if (!gw || strcmp(gw, "GW_01") != 0) return;
+    }
+    RuntimeConfig next = readRuntimeConfig();
+    if (doc["target_soil_pct"].is<float>()) {
+      const float target = doc["target_soil_pct"].as<float>();
+      if (std::isfinite(target) && target >= 0.0f && target <= 100.0f) {
+        next.targetSoilPct = target;
+      }
+    }
+    if (doc["irrigation_enabled"].is<bool>()) {
+      next.irrigationEnabled = doc["irrigation_enabled"].as<bool>();
+    }
+    writeRuntimeConfig(next.targetSoilPct, next.irrigationEnabled);
+    Serial.printf("[MQTT] Config synced: target=%.1f%% enabled=%s\n",
+                  next.targetSoilPct, next.irrigationEnabled ? "true" : "false");
+    return;
+  }
+
+  if (strcmp(topic, MQTT_TOPIC_CMD) == 0) {
+    String msg;
+    for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
+    if (msg.indexOf("WATER_NOW") >= 0) {
+      // Public MQTT is not an authenticated actuator command channel.
+      Serial.println("[MQTT] WATER_NOW rejected; automatic controller only");
+    } else if (msg.indexOf("SNAP_NOW") >= 0) {
+      requestNode1Snapshot("สั่งถ่ายภาพอัปเดตผ่าน Dashboard");
+    }
   }
 }
 
@@ -401,6 +454,7 @@ void ensureConnections() {
     String clientId = "SmartPot-GW-" + String((uint32_t)ESP.getEfuseMac(), HEX);
     if (mqtt.connect(clientId.c_str())) {
       mqtt.subscribe(MQTT_TOPIC_CMD);
+      mqtt.subscribe(MQTT_TOPIC_CONFIG);
       Serial.println("[MQTT] Connected to broker");
     }
   }
@@ -420,7 +474,7 @@ void setup() {
 
   // 2. ตั้งค่าขารีเลย์
   pinMode(PIN_RELAY_PUMP, OUTPUT);
-  setPump(false);
+  setPump(false, false);
 
   // 3. สแกนบัส I2C ทั้งหมดและเชื่อมต่อ AH172 (VL53L0X @ 0x29)
   // 3. เช็กการเชื่อมต่อ AH172 (0x29) และตั้งค่าความเสถียรของบัส I2C
@@ -474,7 +528,7 @@ void setup() {
     attachInterrupt(digitalPinToInterrupt(PIN_FLOW_PULSE), onFlowPulse, FALLING);
   }
   Serial.printf("[DOSING] %s; rate=%.3f ml/s; armed=%d\n",
-                USE_FLOW_SENSOR ? "FLOW_SENSOR" : "TIMED_PUMP", PUMP_RATE_ML_PER_SEC, int(IRRIGATION_ENABLE_PUMP));
+                USE_FLOW_SENSOR ? "FLOW_SENSOR" : "TIMED_PUMP", PUMP_RATE_ML_PER_SEC, int(IRRIGATION_ENABLE_PUMP_DEFAULT));
 
   imgBuffer = (uint8_t*)(psramFound() ? ps_malloc(MAX_IMAGE_SIZE) : malloc(MAX_IMAGE_SIZE));
 
@@ -619,12 +673,12 @@ void loop() {
       doc["uptime_ms"] = status.nowMs;
       doc["controller_state"] = status.decision.state;
       doc["controller_reason"] = status.decision.reason;
-      doc["target_soil_pct"] = irrigation::TARGET_SOIL;
+      doc["target_soil_pct"] = status.targetSoilPct;
       doc["dose_ml"] = status.decision.doseMl;
       doc["preview_dose_ml"] = status.decision.previewMl;
       doc["moisture_error_pp"] = status.decision.error;
       doc["sensors_fresh"] = status.decision.fresh;
-      doc["irrigation_enabled"] = IRRIGATION_ENABLE_PUMP;
+      doc["irrigation_enabled"] = status.irrigationEnabled;
       char jsonBuf[1280];
       if (measureJson(doc) < sizeof(jsonBuf)) {
         serializeJson(doc, jsonBuf, sizeof(jsonBuf));
