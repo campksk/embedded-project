@@ -77,7 +77,8 @@ uint8_t node2MAC[] = {0x80, 0xB5, 0x4E, 0xC1, 0xB3, 0xF4}; // Node 2 (ESP32-S3)
 #define RELAY_ACTIVE_LOW  false
 
 // ===== 3. เกณฑ์ควบคุม Closed-Loop และความปลอดภัย =====
-const float TANK_HEIGHT_CM            = 70.0f;
+const float DIST_FULL_CM              = 16.0f;   // ระยะจากหัวเซนเซอร์ถึงผิวน้ำตอนเต็ม 100%
+const float DIST_EMPTY_CM             = 40.5f;   // ระยะจากหัวเซนเซอร์ถึงระดับน้ำต่ำสุด 0%
 const float FLOW_CALIB_FACTOR         = 98.0f;
 const unsigned long NODE_STALE_MS     = 30000;   // ถือว่าข้อมูล Node เก่าเกินไปหากขาดการติดต่อเกิน 30 วิ
 
@@ -252,8 +253,11 @@ void tankTask(void*) {
       const auto rangeError = lox.rangingTest(&m, false);
       if (rangeError == VL53L0X_ERROR_NONE && m.RangeStatus == 0) {
         const float distCm = m.RangeMilliMeter / 10.0f;
-        sample.pct = (constrain(TANK_HEIGHT_CM - distCm, 0.0f, TANK_HEIGHT_CM) / TANK_HEIGHT_CM) * 100.0f;
-        sample.valid = true;
+        const float spanCm = DIST_EMPTY_CM - DIST_FULL_CM;
+        if (spanCm > 0.0f) {
+          sample.pct = (constrain(DIST_EMPTY_CM - distCm, 0.0f, spanCm) / spanCm) * 100.0f;
+          sample.valid = true;
+        }
       }
     }
     sample.sampledMs = millis();
