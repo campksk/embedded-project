@@ -131,6 +131,7 @@ struct ControlStatus {
   uint32_t nowMs;
   float targetSoilPct;
   bool irrigationEnabled;
+  uint32_t pumpActivationCount;
 };
 struct RuntimeConfig {
   float targetSoilPct = irrigation::TARGET_SOIL;
@@ -184,8 +185,10 @@ volatile uint32_t flowPulseCount = 0;
 // The ISR counter is free-running; never reset it between sessions.
 irrigation::FlowMeter flowMeter(FLOW_CALIB_FACTOR * 60.0);
 irrigation::TimedPumpMeter timedMeter(PUMP_RATE_ML_PER_SEC);
-bool pumpRunning                 = false;
-// Return the counter for the selected mode. Never label estimates as measurements.
+bool pumpRunning = false;
+
+// นับจำนวนครั้งที่สั่งเปิดปั๊มตั้งแต่ Gateway เปิดเครื่อง
+uint32_t pumpActivationCount = 0; // Return the counter for the selected mode. Never label estimates as measurements.
 double dosingTotalMl() { return USE_FLOW_SENSOR ? flowMeter.totalMl() : timedMeter.totalMl(); }
 double dosingSessionMl() { return USE_FLOW_SENSOR ? flowMeter.sessionMl() : timedMeter.sessionMl(); }
 unsigned long lastPublishTime    = 0;
@@ -216,8 +219,11 @@ void setPump(bool on, bool irrigationEnabled) {
     }
   }
   digitalWrite(PIN_RELAY_PUMP, RELAY_ACTIVE_LOW ? (on ? LOW : HIGH) : (on ? HIGH : LOW));
-  pumpRunning = on;
-  const uint32_t switchedMs = millis();
+pumpRunning = on;
+// นับเฉพาะการเปลี่ยนสถานะจาก OFF เป็น ON
+if (on) {
+    ++pumpActivationCount;
+}  const uint32_t switchedMs = millis();
   if (USE_FLOW_SENSOR) {
     if (!on) { updateFlowMeter(switchedMs); flowMeter.endSession(); }
   } else if (on) timedMeter.beginSession(switchedMs);
@@ -280,8 +286,7 @@ void controlTask(void*) {
         node2Online ? soil.raw : -1,
         tankReceived && tank.valid && now - tank.sampledMs <= irrigation::TANK_STALE_MS ? tank.pct : -1.0f,
         node2Online ? soil.temp : -1.0f, node2Online, now,
-        cfg.targetSoilPct, enabled};
-    xQueueOverwrite(statusQueue, &status);
+        cfg.targetSoilPct, cfg.irrigationEnabled,pumpActivationCount};    xQueueOverwrite(statusQueue, &status);
     vTaskDelayUntil(&wake, pdMS_TO_TICKS(50));
   }
 }
@@ -688,6 +693,7 @@ void loop() {
       doc["temp_c"] = status.temp;
       doc["water_pct"] = status.tank;
       doc["pump_on"] = status.pumpOn;
+      doc["pump_activation_count"] = status.pumpActivationCount;
       doc["node1_online"] = n1.seenMs != 0 && publishNow - n1.seenMs <= NODE_STALE_MS;
       doc["node1_lux"] = n1.lux;
       doc["ai_status"] = n1.plantStatus;
