@@ -9,6 +9,13 @@
 #include <OneWire.h>
 #include <DallasTemperature.h>
 #include "protocol.h"
+#include "remote_ota.h"
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+
+extern uint8_t gatewayMAC[];
+QueueHandle_t otaNodeQueue = nullptr;
+remoteota::Pending otaPending;
 
 #ifndef WIFI_SSID
 #define WIFI_SSID "YOUR_WIFI_SSID"
@@ -24,9 +31,9 @@
 // Change to E6-v2 for the OTA demonstration, then build again.
 constexpr const char* NODE2_FW_VERSION = "E6-v1";
 
-// Enter maintenance only from local Serial ('o'). Normal ESP-NOW is unchanged.
-// Disconnect pump power at Gateway before entering this mode.
-void enterOtaMaintenance() {
+// Serial fallback still requires physically disconnecting pump power.
+// Remote session is accepted only after a signed fresh challenge response.
+void enterOtaMaintenance(const remoteota::Packet* session = nullptr) {
   if (std::strlen(OTA_PASSWORD) < 12) {
     Serial.println("[OTA] Set OTA_PASSWORD (at least 12 characters) in ESP32/.env first");
     return;
@@ -52,7 +59,17 @@ void enterOtaMaintenance() {
     ESP.restart();
     return;
   }
+  // ESP-NOW was deinitialized before associating. Re-create the peer on
+  // the connected AP channel so READY messages can return to the Gateway.
+  bool reportReady = false;
+  if (session && esp_now_init() == ESP_OK) {
+    esp_now_peer_info_t peer = {};
+    memcpy(peer.peer_addr, gatewayMAC, 6); peer.channel = 0; peer.encrypt = false;
+    reportReady = esp_now_add_peer(&peer) == ESP_OK;
+    if (!reportReady) Serial.println("[OTA] READY reporting unavailable; use mDNS or Serial IP");
+  }
   ArduinoOTA.setHostname("smartchili-node2");
+  ArduinoOTA.setPort(3232);
   ArduinoOTA.setPassword(OTA_PASSWORD);
   ArduinoOTA.setRebootOnSuccess(true);
   ArduinoOTA.onStart([]() { Serial.println("[OTA] START"); });
@@ -65,9 +82,20 @@ void enterOtaMaintenance() {
                 WiFi.localIP().toString().c_str(), NODE2_FW_VERSION);
   Serial.println("[OTA] 5-minute maintenance window; press r to cancel");
   const uint32_t readyAt = millis();
+  uint32_t readySeq = 0, lastReady = 0;
   // handle() may block during the transfer; never interrupt it mid-flash.
   while (millis() - readyAt < 300000UL && WiFi.status() == WL_CONNECTED) {
     if (Serial.available() && Serial.read() == 'r') break;
+    const uint32_t now = millis();
+    if (reportReady && (!readySeq || now - lastReady >= 1000)) {
+      auto p = remoteota::make(remoteota::READY, session->request, session->challenge);
+      const IPAddress ip = WiFi.localIP();
+      for (size_t i = 0; i < 4; ++i) p.ip[i] = ip[i];
+      p.sequence = ++readySeq;
+      snprintf(p.firmware, sizeof(p.firmware), "%s", NODE2_FW_VERSION);
+      if (remoteota::sign(p)) esp_now_send(gatewayMAC, reinterpret_cast<const uint8_t*>(&p), sizeof(p));
+      lastReady = now;
+    }
     ArduinoOTA.handle();
     delay(10);
   }
@@ -110,6 +138,34 @@ void onDataSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
 }
 #endif
 
+// Copy only in the Wi-Fi callback. Verify HMAC and run OTA in loop().
+#if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+void onOtaRecv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
+  const uint8_t* sender = info ? info->src_addr : nullptr;
+#else
+void onOtaRecv(const uint8_t* sender, const uint8_t* data, int len) {
+#endif
+  if (!otaNodeQueue || !sender || !data || memcmp(sender, gatewayMAC, 6) != 0 ||
+      len != sizeof(remoteota::Packet) || data[0] != remoteota::HEADER) return;
+  remoteota::Packet p; memcpy(&p, data, sizeof(p));
+  xQueueSend(otaNodeQueue, &p, 0);
+}
+bool sendPacketReliable(const uint8_t* payload, size_t len, int retries);
+void serviceOtaRequests() {
+  if (!otaNodeQueue || !remoteota::configured() || strlen(OTA_PASSWORD) < 12) return;
+  remoteota::Packet p;
+  while (xQueueReceive(otaNodeQueue, &p, 0) == pdTRUE) {
+    if (!remoteota::verify(p)) continue;
+    const uint32_t now = millis();
+    if (p.kind == remoteota::REQUEST) {
+      otaPending.issue(p, now);
+      auto reply = remoteota::make(remoteota::CHALLENGE, otaPending.request, otaPending.challenge);
+      if (remoteota::sign(reply)) sendPacketReliable(reinterpret_cast<const uint8_t*>(&reply), sizeof(reply), 1);
+    } else if (otaPending.consume(p, now)) {
+      enterOtaMaintenance(&p); // blocks here, not in the ESP-NOW callback
+    }
+  }
+}
 uint8_t detectRouterChannel(const char* ssid) {
   int n = WiFi.scanNetworks();
   for (int i = 0; i < n; i++) {
@@ -191,6 +247,9 @@ void setup() {
     return;
   }
   esp_now_register_send_cb(onDataSent);
+  otaNodeQueue = xQueueCreate(4, sizeof(remoteota::Packet));
+  if (otaNodeQueue && remoteota::configured()) esp_now_register_recv_cb(onOtaRecv);
+  else Serial.println("[OTA] remote trigger disabled; check OTA_LINK_KEY and queue");
 
   esp_now_peer_info_t peer = {};
   memcpy(peer.peer_addr, gatewayMAC, 6);
@@ -203,6 +262,7 @@ void setup() {
 }
 
 void loop() {
+  serviceOtaRequests();
   if (Serial.available()) {
     char cmd = Serial.read();
     if (cmd == 'm') {
