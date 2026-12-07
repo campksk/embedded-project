@@ -19,7 +19,7 @@
 #include <time.h>
 #include "cloud_ca.h"
 #include "remote_ota.h"
-
+constexpr bool DISCORD_VERIFY_TLS = false;
 // Safe boot: remote request alone cannot arm a physical pump.
 constexpr bool IRRIGATION_ENABLE_PUMP_DEFAULT = false;
 // Phase 6: explicitly select mode. Never switch automatically on a flow fault.
@@ -483,16 +483,31 @@ void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
 // ===== ส่งแจ้งเตือน + แนบรูปภาพเข้า Discord Webhook =====
 void sendDiscordWithImage(const String &message, const uint8_t *jpgData, size_t jpgLen) {
   String url = String(DISCORD_WEBHOOK_URL);
-  if (!url.startsWith("https://discord.com/")) return;
-  if (!DISCORD_ROOT_CA[0] || !cloudClockReady()) {
-    Serial.println("[DISCORD] skipped: trusted CA or clock unavailable");
-    return;
-  }
-
   String path = url.substring(String("https://discord.com").length());
-  WiFiClientSecure client;
-  client.setCACert(DISCORD_ROOT_CA);
-  client.setHandshakeTimeout(8);
+
+WiFiClientSecure client;
+
+if (DISCORD_VERIFY_TLS) {
+
+    // Secure Mode
+    if (!DISCORD_ROOT_CA[0] || !cloudClockReady()) {
+        Serial.println("[DISCORD] CA or clock unavailable");
+        return;
+    }
+
+    client.setCACert(DISCORD_ROOT_CA);
+
+} else {
+
+    // Temporary Demo Mode: no server verification
+    client.setInsecure();
+
+    Serial.println(
+        "[DISCORD] WARNING: TLS verification disabled"
+    );
+}
+
+client.setHandshakeTimeout(8);
 
   if (!client.connect("discord.com", 443)) {
     Serial.println("[DISCORD] Connection failed");
