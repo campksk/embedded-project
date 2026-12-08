@@ -1,313 +1,201 @@
-
 #pragma once
-
 #include "irrigation_controller.h"
 #include <cstdint>
 
 namespace irrigation {
-
-// =====================================
-// 1. Configuration
-// =====================================
-
-constexpr uint32_t SOAK_MS = 60000; //รอน้ำซึม 60 วินาที
+constexpr uint32_t SOAK_MS = 60000;
 constexpr uint32_t MAX_PUMP_MS = 15000;
 constexpr uint32_t NO_FLOW_MS = 3000;
-
 constexpr float MAX_CYCLE_ML = 300.0f;
+// Local, supervised one-shot demo: never a continuous relay override.
+constexpr float MANUAL_DOSE_ML = 30.0f;
+constexpr uint32_t MANUAL_MAX_MS = 5000;
 
+// Timed mode is explicitly selected, never an automatic fallback on NO_FLOW.
+enum class DosingMode { FLOW_SENSOR, TIMED_PUMP };
+constexpr uint32_t TIMED_MAX_PULSE_MS = 5000;
+constexpr uint32_t TIMED_MIN_PULSE_MS = 50;
+constexpr unsigned TIMED_MAX_PULSES = 6;
+constexpr unsigned TIMED_PROGRESS_PULSES = 2;
+constexpr float TIMED_MIN_PROGRESS_PP = 2.0f;
+inline bool validPumpRate(float rate) { return std::isfinite(rate) && rate > 0 && rate <= 1000.0f; }
+// Floor duration rather than rounding upward. Reject unrepresentably short doses.
+inline uint32_t timedDurationMs(float dose, float rate) {
+    if (!validPumpRate(rate) || !std::isfinite(dose) || dose <= 0) return 0;
+    const double ms = (std::min)(double(TIMED_MAX_PULSE_MS), double(dose) * 1000.0 / rate);
+    return ms >= TIMED_MIN_PULSE_MS ? static_cast<uint32_t>(ms) : 0;
+}
+inline float timedPlannedMl(float dose, float rate) {
+    return static_cast<float>(double(timedDurationMs(dose, rate)) * rate / 1000.0);
+}
 
-// =====================================
-// 2. System States
-// =====================================
-
-enum class State {
-    IDLE,
-    WATERING,
-    SOAKING,
-    FAULT
-};
-
-
-// =====================================
-// 3. Input จากระบบ Sensor
-// =====================================
+enum class State { IDLE, WATERING, SOAKING, FAULT };
 
 struct Input {
-    uint32_t nowMs;         // เวลาปัจจุบัน
-    float soil;             // ความชื้นในดิน (%)
-    float tank;             // ระดับน้ำในถัง (%)
-    float totalMl;          // ปริมาณน้ำสะสมจาก Flow Sensor
-    uint32_t soilSampleMs;  // เวลาที่ได้รับค่าความชื้นล่าสุด
-    bool sensorsFresh;      // ข้อมูล Sensor ยังไม่หมดอายุ
+    uint32_t nowMs;
+    float soil;
+    float tank;
+    double totalMl;
+    uint32_t soilSampleMs;
+    bool sensorsFresh;
 };
-
-
-// =====================================
-// 4. Output ของ Controller
-// =====================================
 
 struct Output {
     State state;
-    bool pumpOn;           // คำสั่งที่ต้องการให้ปั๊มทำ
-    float doseMl;          // ปริมาณน้ำเป้าหมายของ Pulse
-    const char* reason;    // เหตุผลของการตัดสินใจ
+    bool pumpOn;
+    float doseMl;
+    const char* reason;
 };
 
-
-// =====================================
-// 5. State Machine Controller
-// =====================================
-
 class Controller {
-
 private:
-
+    DosingMode mode_;
+    float rate_;
+    uint32_t plannedMs_ = 0;
+    bool manualUsed_ = false;
+    unsigned pulses_ = 0, progressPulses_ = 0;
+    float progressSoil_ = 0;
     State state_ = State::IDLE;
-
-    uint32_t since_ = 0;
-    uint32_t lastFlowMs_ = 0;
-
-    float cycleStartMl_ = 0;
-    float pulseStartMl_ = 0;
-    float lastTotalMl_ = 0;
+    uint32_t since_ = 0, lastFlowMs_ = 0;
+    double cycleStartMl_ = 0, pulseStartMl_ = 0;
+    double lastTotalMl_ = 0;
     float doseMl_ = 0;
-
     const char* reason_ = "IDLE";
 
-
-    // สร้าง Output จากสถานะปัจจุบัน
     Output output() const {
-
-        return {
-            state_,
-            state_ == State::WATERING,
-            doseMl_,
-            reason_
-        };
+        return {state_, state_ == State::WATERING, doseMl_, reason_};
     }
 
-
-    // หยุดระบบเมื่อพบความผิดปกติ
     Output fault(const char* reason) {
-
         state_ = State::FAULT;
         doseMl_ = 0;
         reason_ = reason;
-
         return output();
     }
 
-
-    // เริ่มจ่ายน้ำหนึ่ง Pulse
-    Output startPulse(
-        const Input& in,
-        const Decision& d
-    ) {
-
-        // คำนวณปริมาณน้ำที่ยังอนุญาตให้จ่ายได้
-        float remaining = MAX_CYCLE_ML -
-                          (in.totalMl - cycleStartMl_);
-
-        if (remaining <= 0) {
-            return fault("CYCLE_LIMIT");
+    Output startPulse(const Input& in, const Decision& d) {
+        double remaining = MAX_CYCLE_ML - (in.totalMl - cycleStartMl_);
+        if (remaining <= 0) return fault("CYCLE_LIMIT");
+        doseMl_ = static_cast<float>((std::min)(static_cast<double>(d.doseMl), remaining));
+        if (mode_ == DosingMode::TIMED_PUMP) {
+            if (pulses_ >= TIMED_MAX_PULSES) return fault("TIMED_PULSE_LIMIT");
+            plannedMs_ = timedDurationMs(doseMl_, rate_);
+            if (plannedMs_ == 0) return fault("TIMED_DOSE_TOO_SHORT");
+            doseMl_ = timedPlannedMl(doseMl_, rate_);
+            ++pulses_; ++progressPulses_;
         }
-
-        // จำกัด Dose ไม่ให้เกินน้ำที่เหลือใน Cycle
-        doseMl_ = std::min(d.doseMl, remaining);
-
-        // บันทึกปริมาณน้ำก่อนเริ่มรด
-        pulseStartMl_ = in.totalMl;
-        lastTotalMl_ = in.totalMl;
-
-        // บันทึกเวลาเริ่มต้น
-        since_ = in.nowMs;
-        lastFlowMs_ = in.nowMs;
-
+        pulseStartMl_ = lastTotalMl_ = in.totalMl;
+        since_ = lastFlowMs_ = in.nowMs;
         state_ = State::WATERING;
         reason_ = "WATER_PULSE";
-
         return output();
     }
 
-
 public:
-
-    // ฟังก์ชันหลัก เรียกซ้ำตลอดการทำงาน
-    Output tick(const Input& in) {
-
-        // ถ้าเกิด Fault แล้ว จะไม่กลับมารดน้ำเอง
-        if (state_ == State::FAULT) {
-            return output();
-        }
-
-        // ตรวจสอบว่าข้อมูล Sensor ยังใหม่อยู่
-        if (!in.sensorsFresh) {
-            return fault("STALE_SENSOR");
-        }
-
-        // เรียก Calculation Engine จาก Phase 1
-        auto d = calculate(
-            in.soil,
-            in.tank,
-            state_ != State::IDLE
-        );
-
-
-        // =================================
-        // Safety Checking
-        // =================================
-
-        if (!std::isfinite(in.totalMl) ||
-            in.totalMl < 0 ||
-            !std::isfinite(in.soil) ||
-            in.soil < 0 || in.soil > 100 ||
-            !std::isfinite(in.tank) ||
-            in.tank < 0 || in.tank > 100) {
-
+    explicit Controller(DosingMode mode = DosingMode::FLOW_SENSOR, float rate = 0)
+        : mode_(mode), rate_(rate) {}
+    State state() const { return state_; }
+    Output tick(const Input& in, float targetSoil = TARGET_SOIL, bool manual = false) {
+        if (state_ == State::FAULT) return output();
+        if (mode_ == DosingMode::TIMED_PUMP && !validPumpRate(rate_))
+            return fault("TIMED_UNCALIBRATED");
+        if (!in.sensorsFresh) return fault("STALE_SENSOR");
+        auto d = calculate(in.soil, in.tank, state_ != State::IDLE, targetSoil);
+        if (!std::isfinite(in.totalMl) || in.totalMl < 0 ||
+            !std::isfinite(in.soil) || in.soil < 0 || in.soil > 100 ||
+            !std::isfinite(in.tank) || in.tank < 0 || in.tank > 100 ||
+            !std::isfinite(targetSoil) || targetSoil < 0 || targetSoil > 100)
             return fault("INVALID_SENSOR");
-        }
-
-        if (in.tank < MIN_TANK) {
-            return fault("LOW_WATER");
-        }
-
-        // ตรวจสอบ Flow Counter ถูก Reset
-        if (state_ != State::IDLE &&
-            in.totalMl < lastTotalMl_) {
-
+        if (in.tank < MIN_TANK) return fault("LOW_WATER");
+        if (state_ != State::IDLE && in.totalMl < lastTotalMl_)
             return fault("FLOW_COUNTER_RESET");
-        }
-
-
-        // =================================
-        // State Machine
-        // =================================
 
         switch (state_) {
-
-        // -----------------------------
-        // STATE 1: IDLE
-        // -----------------------------
-
         case State::IDLE:
-
             doseMl_ = 0;
-            reason_ = d.reason;
-
-            if (d.shouldWater) {
-
-                // เริ่ม Cycle ใหม่
+            if (manual) {
+                // One pulse per local manual session. Never resume auto watering.
+                if (manualUsed_) { reason_ = "MANUAL_DONE"; break; }
+                manualUsed_ = true;
                 cycleStartMl_ = in.totalMl;
-
+                const Decision oneShot = {true, 0, MANUAL_DOSE_ML, MANUAL_DOSE_ML, "MANUAL_PULSE"};
+                startPulse(in, oneShot);
+                if (state_ == State::WATERING) reason_ = "MANUAL_PULSE";
+                break;
+            }
+            reason_ = d.reason;
+            if (d.shouldWater) {
+                cycleStartMl_ = in.totalMl;
+                pulses_ = progressPulses_ = 0;
+                progressSoil_ = in.soil;
                 return startPulse(in, d);
             }
-
             break;
 
-
-        // -----------------------------
-        // STATE 2: WATERING
-        // -----------------------------
-
         case State::WATERING:
-
-            // ถ้ามีน้ำไหลเพิ่มขึ้น
-            // ให้อัปเดตเวลาที่พบการไหลล่าสุด
-            if (in.totalMl > lastTotalMl_) {
-                lastFlowMs_ = in.nowMs;
-            }
-
+            if (in.totalMl > lastTotalMl_) lastFlowMs_ = in.nowMs;
             lastTotalMl_ = in.totalMl;
-
-            // ป้องกันปั๊มเปิดนานเกินไป
-            if (in.nowMs - since_ >= MAX_PUMP_MS) {
-                return fault("PUMP_TIMEOUT");
+            if (manual) {
+                if ((mode_ == DosingMode::TIMED_PUMP && in.nowMs - since_ >= plannedMs_) ||
+                    in.totalMl - pulseStartMl_ >= doseMl_) {
+                    state_ = State::IDLE;
+                    doseMl_ = 0;
+                    reason_ = "MANUAL_DONE";
+                } else if (in.nowMs - since_ >= MANUAL_MAX_MS) {
+                    return fault("MANUAL_TIMEOUT");
+                } else if (mode_ == DosingMode::FLOW_SENSOR && in.nowMs - lastFlowMs_ >= NO_FLOW_MS) {
+                    return fault("NO_FLOW");
+                }
+                break;
             }
-
-            // ตรวจสอบปริมาณน้ำที่จ่ายจริง
-            if (
+            if (in.nowMs - since_ >= MAX_PUMP_MS)
+                return fault("PUMP_TIMEOUT");
+            // Timed mode has no actual flow feedback. The estimated counter is
+            // based on commanded relay-on duration, and the planned time is
+            // independently checked here. MAX_PUMP_MS remains a hard software guard.
+            if ((mode_ == DosingMode::TIMED_PUMP && in.nowMs - since_ >= plannedMs_) ||
                 in.totalMl - pulseStartMl_ >= doseMl_ ||
                 in.totalMl - cycleStartMl_ >= MAX_CYCLE_ML ||
-                in.soil >= TARGET_SOIL
-            ) {
-
-                // หยุดปั๊มและเข้าสู่ช่วงรอน้ำซึม
+                in.soil >= targetSoil) {
                 state_ = State::SOAKING;
                 since_ = in.nowMs;
                 reason_ = "WAIT_SOAK";
-
-            } else if (
-                in.nowMs - lastFlowMs_ >= NO_FLOW_MS
-            ) {
-
+            } else if (mode_ == DosingMode::FLOW_SENSOR && in.nowMs - lastFlowMs_ >= NO_FLOW_MS) {
                 return fault("NO_FLOW");
             }
-
             break;
 
-
-        // -----------------------------
-        // STATE 3: SOAKING
-        // -----------------------------
-
         case State::SOAKING: {
-
             lastTotalMl_ = in.totalMl;
-
             uint32_t elapsed = in.nowMs - since_;
-
-            // รอให้น้ำซึมครบตามเวลาที่กำหนด
-            if (elapsed < SOAK_MS) {
-                break;
-            }
-
-            // ต้องได้รับค่าความชื้นใหม่หลังรอครบ
-            if (in.nowMs - in.soilSampleMs >
-                elapsed - SOAK_MS) {
-                break;
-            }
-
-            // Feedback: ตรวจความชื้นหลังรดน้ำ
-            if (in.soil >= TARGET_SOIL) {
-
-                // ถึงเป้าหมายแล้ว จบ Cycle
+            if (elapsed < SOAK_MS) break;
+            if (in.nowMs - in.soilSampleMs > elapsed - SOAK_MS) break;
+            if (in.soil >= targetSoil) {
                 state_ = State::IDLE;
                 doseMl_ = 0;
                 reason_ = "TARGET_REACHED";
-
             } else {
-
-                // ยังไม่ถึงเป้าหมาย คำนวณ Pulse ใหม่
+                if (mode_ == DosingMode::TIMED_PUMP && progressPulses_ >= TIMED_PROGRESS_PULSES) {
+                    if (in.soil - progressSoil_ < TIMED_MIN_PROGRESS_PP)
+                        return fault("SOIL_NO_RESPONSE");
+                    progressSoil_ = in.soil;
+                    progressPulses_ = 0;
+                }
                 return startPulse(in, d);
             }
-
             break;
         }
-
-
-        // -----------------------------
-        // STATE 4: FAULT
-        // -----------------------------
-
         case State::FAULT:
-
             break;
         }
-
         return output();
     }
 
-
-    // Reset Fault หลังผู้ดูแลแก้ไขปัญหาแล้ว
     void resetFault() {
-
         if (state_ == State::FAULT) {
-
             state_ = State::IDLE;
             reason_ = "RESET";
         }
     }
 };
-
 }

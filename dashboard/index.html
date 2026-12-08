@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#171a18">
+    <title>Smart Chili Dashboard</title>
+    <link rel="stylesheet" href="./styles.css">
+    <script src="./dashboard.js" defer></script>
+  </head>
+  <body>
+    <main class="dashboard">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none">
+              <path d="M12 21v-9m0 3c-5.2 0-8-2.8-8-8 5.2 0 8 2.8 8 8Zm0-4c0-4.5 2.5-7 7-7 0 4.5-2.5 7-7 7Z" />
+            </svg>
+          </span>
+          <div>
+            <h1>Smart Chili Dashboard</h1>
+            <p class="subtitle">Live greenhouse overview</p>
+          </div>
+        </div>
+        <div class="connection-wrap" data-state="connecting">
+          <span id="connection-dot" class="connection-dot" aria-hidden="true"></span>
+          <span id="connection-status" class="connection-status">Connecting</span>
+        </div>
+      </header>
+
+      <section class="metrics" aria-label="Current sensor readings">
+        <article class="metric-card">
+          <span class="metric-icon green" aria-hidden="true">⌁</span>
+          <p>Soil Moisture</p>
+          <strong id="soil-value">--</strong>
+        </article>
+        <article class="metric-card">
+          <span class="metric-icon orange" aria-hidden="true">♨</span>
+          <p>Temperature</p>
+          <strong id="temperature-value">--</strong>
+        </article>
+        <article class="metric-card">
+          <span class="metric-icon orange" aria-hidden="true">☼</span>
+          <p>Light Intensity</p>
+          <strong id="light-value">--</strong>
+        </article>
+        <article class="metric-card">
+          <span class="metric-icon blue" aria-hidden="true">♢</span>
+          <p>Water Tank</p>
+          <strong id="tank-value">--</strong>
+        </article>
+      </section>
+
+      <section class="controller" aria-label="Controller status">
+        <div class="status-row">
+          <span>Controller State</span>
+          <strong id="controller-state">--</strong>
+        </div>
+        <div class="status-row">
+          <span>Pump</span>
+          <strong id="pump-state">--</strong>
+        </div>
+        <div class="status-row">
+          <span>Target Soil Moisture</span>
+          <strong id="target-value">--</strong>
+        </div>
+        <div class="status-row">
+          <span>Lifetime Water</span>
+          <strong id="water-total">--</strong>
+        </div>
+        <div class="status-row">
+          <span>Boot Water (current uptime)</span>
+          <strong id="boot-water-total">--</strong>
+        </div>
+      </section>
+
+      <section class="config-section" aria-labelledby="config-title">
+        <div class="section-heading">
+          <div>
+            <h2 id="config-title">Irrigation Config</h2>
+            <p>Persisted in MongoDB and synced via retained MQTT</p>
+          </div>
+          <span id="config-sync-badge" class="sync-badge" data-state="unknown">--</span>
+        </div>
+        <form id="config-form" class="config-form">
+          <label class="config-field">
+            <span>Target Soil (%)</span>
+            <input id="config-target-input" type="number" min="0" max="100" step="1" value="60" required>
+          </label>
+          <label class="config-toggle">
+            <input id="config-enabled-input" type="checkbox">
+            <span>Irrigation Enabled</span>
+          </label>
+          <button id="config-save-btn" type="submit">Save &amp; Sync</button>
+        </form>
+        <p id="config-feedback" class="config-feedback" aria-live="polite"></p>
+      </section>
+
+      <section class="history-section" aria-labelledby="history-title">
+        <div class="section-heading">
+          <div>
+            <h2 id="history-title">Soil Moisture History</h2>
+            <p>Recent readings from MongoDB · last 12 hours</p>
+          </div>
+          <span class="history-range">0–100%</span>
+        </div>
+        <div id="chart" class="chart" role="img" aria-label="Soil moisture history chart">
+          <p class="chart-empty">Waiting for valid soil moisture readings…</p>
+        </div>
+        <div class="chart-legend">
+          <span><i class="legend-dot soil-dot"></i>Soil moisture</span>
+          <span><i class="legend-dot target-dot"></i>Target</span>
+        </div>
+      </section>
+
+      <section class="health-card" aria-label="Plant health">
+        <div class="plant-mark" aria-hidden="true">
+          <svg viewBox="0 0 48 48" fill="none">
+            <path d="M24 41V22m0 10C13 32 8 26 8 15c11 0 16 6 16 17Zm0-9c0-10 5-15 16-15 0 10-5 15-16 15Z" />
+            <path d="M12 39h24" />
+          </svg>
+        </div>
+        <div class="health-copy">
+          <p class="eyebrow">Plant Health Monitoring</p>
+          <strong id="plant-status" class="health-status">Waiting for sensor</strong>
+          <p id="plant-confidence" class="health-detail">Node 1 has not reported yet</p>
+          <p id="disease-result" class="health-detail disease-detail"></p>
+        </div>
+      </section>
+
+      <footer class="footer">
+        <span id="last-updated">Last update: waiting for telemetry</span>
+        <span id="gateway-label">Backend + MongoDB · GW_01</span>
+      </footer>
+    </main>
+  </body>
+</html>
