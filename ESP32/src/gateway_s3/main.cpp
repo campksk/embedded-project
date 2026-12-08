@@ -500,6 +500,8 @@ void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
   } else if (fromNode1 && data[0] == HEADER_DISEASE_RESULT && len == sizeof(DiseaseResultPacket)) {
     DiseaseResultPacket pkt;
     memcpy(&pkt, data, sizeof(pkt));
+    if (pkt.class_index >= DISEASE_CLASS_COUNT ||
+        !(pkt.confidence >= 0.0f && pkt.confidence <= 1.0f)) return;
     const uint32_t received = millis();
     portENTER_CRITICAL(&node1Mux);
     node1DiseaseImageId = pkt.image_id;
@@ -631,11 +633,35 @@ bool sendDiscordWithImage(const String &message, const uint8_t *jpgData, size_t 
 }
 
 // ===== สร้างข้อความรายงาน: ส่วนของ Node1 แสดง N/A เมื่อออฟไลน์ (ไม่โชว์ค่าเก่าค้าง) =====
+const char *plantHealthName(uint8_t status) {
+  static const char *const names[] = {
+    "ใบปกติ",
+    "ใบเหลืองขาดน้ำ",
+    "ใบผิดปกติ"
+  };
+  return status < sizeof(names) / sizeof(names[0]) ? names[status] : "ไม่ทราบ";
+}
+
+const char *diseaseClassName(int classIndex) {
+  static const char *const names[DISEASE_CLASS_COUNT] = {
+    "โรคใบจุดแบคทีเรีย",
+    "โรคใบจุดเซอร์โคสปอรา",
+    "โรคใบหงิก",
+    "ใบปกติ",
+    "ภาวะขาดสารอาหาร",
+    "โรคราแป้ง"
+  };
+  return classIndex >= 0 && classIndex < DISEASE_CLASS_COUNT
+      ? names[classIndex] : "ไม่ทราบ";
+}
+
 String buildReport(const String &reason, bool haveStatus, const ControlStatus &status,
                    const Node1Snapshot &n1, bool node1Online, bool hasImage, uint16_t imageId) {
   String diseaseText = "N/A";
-  if (node1Online && hasImage && n1.diseaseClass >= 0 && n1.diseaseImageId == imageId)
-    diseaseText = "Class " + String(n1.diseaseClass) + " (" + String(n1.diseaseConf * 100.0f, 1) + "%)";
+  if (node1Online && hasImage && n1.diseaseClass >= 0 &&
+      n1.diseaseClass < DISEASE_CLASS_COUNT && n1.diseaseImageId == imageId)
+    diseaseText = String(diseaseClassName(n1.diseaseClass)) + " (" +
+        String(n1.diseaseConf * 100.0f, 1) + "%)";
 
   const bool n2 = haveStatus && status.node2Online;
   String msg = "🌿 **Smart Pot Report** (";
@@ -649,7 +675,7 @@ String buildReport(const String &reason, bool haveStatus, const ControlStatus &s
   msg += "\n• แสง: ";
   msg += node1Online ? String(n1.lux, 1) + " lx" : String("N/A");
   msg += " | สถานะใบ: ";
-  msg += node1Online ? String(n1.plantStatus) : String("N/A");
+  msg += node1Online ? String(plantHealthName(n1.plantStatus)) : String("N/A");
   msg += "\n• ผล AI โรคพริก: " + diseaseText;
   return msg;
 }
