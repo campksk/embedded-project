@@ -142,7 +142,7 @@ struct RuntimeConfig {
   bool locallyArmed = false;
   bool manualMode = false; // local one-shot only, never persisted
   bool otaInhibit = false;
-}
+};
 RuntimeConfig runtimeConfig;
 portMUX_TYPE configMux = portMUX_INITIALIZER_UNLOCKED;
 RuntimeConfig readRuntimeConfig() {
