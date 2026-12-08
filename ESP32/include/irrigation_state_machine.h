@@ -7,6 +7,9 @@ constexpr uint32_t SOAK_MS = 60000;
 constexpr uint32_t MAX_PUMP_MS = 15000;
 constexpr uint32_t NO_FLOW_MS = 3000;
 constexpr float MAX_CYCLE_ML = 300.0f;
+// Local, supervised one-shot demo: never a continuous relay override.
+constexpr float MANUAL_DOSE_ML = 30.0f;
+constexpr uint32_t MANUAL_MAX_MS = 5000;
 
 // Timed mode is explicitly selected, never an automatic fallback on NO_FLOW.
 enum class DosingMode { FLOW_SENSOR, TIMED_PUMP };
@@ -49,6 +52,7 @@ private:
     DosingMode mode_;
     float rate_;
     uint32_t plannedMs_ = 0;
+    bool manualUsed_ = false;
     unsigned pulses_ = 0, progressPulses_ = 0;
     float progressSoil_ = 0;
     State state_ = State::IDLE;
@@ -91,7 +95,7 @@ public:
     explicit Controller(DosingMode mode = DosingMode::FLOW_SENSOR, float rate = 0)
         : mode_(mode), rate_(rate) {}
     State state() const { return state_; }
-    Output tick(const Input& in, float targetSoil = TARGET_SOIL) {
+    Output tick(const Input& in, float targetSoil = TARGET_SOIL, bool manual = false) {
         if (state_ == State::FAULT) return output();
         if (mode_ == DosingMode::TIMED_PUMP && !validPumpRate(rate_))
             return fault("TIMED_UNCALIBRATED");
@@ -109,6 +113,16 @@ public:
         switch (state_) {
         case State::IDLE:
             doseMl_ = 0;
+            if (manual) {
+                // One pulse per local manual session. Never resume auto watering.
+                if (manualUsed_) { reason_ = "MANUAL_DONE"; break; }
+                manualUsed_ = true;
+                cycleStartMl_ = in.totalMl;
+                const Decision oneShot = {true, 0, MANUAL_DOSE_ML, MANUAL_DOSE_ML, "MANUAL_PULSE"};
+                startPulse(in, oneShot);
+                if (state_ == State::WATERING) reason_ = "MANUAL_PULSE";
+                break;
+            }
             reason_ = d.reason;
             if (d.shouldWater) {
                 cycleStartMl_ = in.totalMl;
@@ -121,6 +135,19 @@ public:
         case State::WATERING:
             if (in.totalMl > lastTotalMl_) lastFlowMs_ = in.nowMs;
             lastTotalMl_ = in.totalMl;
+            if (manual) {
+                if ((mode_ == DosingMode::TIMED_PUMP && in.nowMs - since_ >= plannedMs_) ||
+                    in.totalMl - pulseStartMl_ >= doseMl_) {
+                    state_ = State::IDLE;
+                    doseMl_ = 0;
+                    reason_ = "MANUAL_DONE";
+                } else if (in.nowMs - since_ >= MANUAL_MAX_MS) {
+                    return fault("MANUAL_TIMEOUT");
+                } else if (mode_ == DosingMode::FLOW_SENSOR && in.nowMs - lastFlowMs_ >= NO_FLOW_MS) {
+                    return fault("NO_FLOW");
+                }
+                break;
+            }
             if (in.nowMs - since_ >= MAX_PUMP_MS)
                 return fault("PUMP_TIMEOUT");
             // Timed mode has no actual flow feedback. The estimated counter is
