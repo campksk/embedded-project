@@ -140,8 +140,9 @@ struct RuntimeConfig {
   float targetSoilPct = irrigation::TARGET_SOIL;
   bool irrigationEnabled = IRRIGATION_ENABLE_PUMP_DEFAULT; // remote request
   bool locallyArmed = false;
+  bool manualMode = false; // local one-shot only, never persisted
   bool otaInhibit = false;
-};
+}
 RuntimeConfig runtimeConfig;
 portMUX_TYPE configMux = portMUX_INITIALIZER_UNLOCKED;
 RuntimeConfig readRuntimeConfig() {
@@ -154,13 +155,17 @@ void writeRuntimeConfig(float targetSoilPct, bool irrigationEnabled) {
   portENTER_CRITICAL(&configMux);
   runtimeConfig.targetSoilPct = targetSoilPct;
   runtimeConfig.irrigationEnabled = irrigationEnabled;
-  if (!irrigationEnabled) runtimeConfig.locallyArmed = false;
+  if (!irrigationEnabled) {
+    runtimeConfig.locallyArmed = false;
+    runtimeConfig.manualMode = false;
+  }
   portEXIT_CRITICAL(&configMux);
 }
 // Only a local serial command can arm; a remote false always disarms.
 void setLocalArming(bool armed) {
   portENTER_CRITICAL(&configMux);
-  runtimeConfig.locallyArmed = armed && runtimeConfig.irrigationEnabled && !runtimeConfig.otaInhibit;
+  if (!armed) runtimeConfig.manualMode = false;
+  runtimeConfig.locallyArmed = armed && runtimeConfig.irrigationEnabled && !runtimeConfig.otaInhibit && !runtimeConfig.manualMode;
   portEXIT_CRITICAL(&configMux);
 }
 // OTA maintenance is a separate inhibit; cloud enable cannot remove it.
@@ -168,6 +173,7 @@ void setOtaInhibit(bool inhibit) {
   portENTER_CRITICAL(&configMux);
   runtimeConfig.otaInhibit = inhibit;
   runtimeConfig.locallyArmed = false;
+  runtimeConfig.manualMode = false;
   portEXIT_CRITICAL(&configMux);
 }
 enum class ControlEvent : uint8_t { CYCLE_STARTED, FAULT };
@@ -268,6 +274,7 @@ void tankTask(void*) {
 
 void controlTask(void*) {
   const char* previousState = "WAIT_SENSOR";
+  bool wasManual = false;
   TickType_t wake = xTaskGetTickCount();
   for (;;) {
     Node2Sample soil = {-1, -1, -1.0f, 0};
@@ -278,11 +285,15 @@ void controlTask(void*) {
     const bool node2Online = received && now - soil.receivedMs <= NODE_STALE_MS;
     updateDosingMeter(now);
     const auto cfg = readRuntimeConfig();
-    const bool enabled = cfg.irrigationEnabled && cfg.locallyArmed && !cfg.otaInhibit;
+    // A manual-to-auto transition must pass through a disabled control tick.
+    // Even a fast d/a sequence cannot inherit a running manual pulse.
+    const bool leavingManual = wasManual && !cfg.manualMode;
+    wasManual = cfg.manualMode;
+    const bool enabled = cfg.irrigationEnabled && (cfg.locallyArmed || cfg.manualMode) && !cfg.otaInhibit && !leavingManual;
     const bool reset = ulTaskNotifyTake(pdTRUE, 0) != 0;
     const auto decision = controller.tick({now, float(soil.soil), tank.pct,
         dosingTotalMl(), soil.receivedMs, tank.sampledMs,
-        received, tankReceived && tank.valid}, enabled, reset, cfg.targetSoilPct);
+        received, tankReceived && tank.valid}, enabled, reset, cfg.targetSoilPct, cfg.manualMode);
     setPump(decision.pumpOn, enabled);
     if (strcmp(previousState, decision.state) != 0) {
       if (strcmp(decision.state, "FAULT") == 0) {
@@ -332,6 +343,30 @@ void otaTransition(OtaStage stage, uint32_t now) {
   if (stage != OtaStage::READY) { otaIp[0] = 0; otaFirmware[0] = 0; }
   Serial.printf("[OTA] %s\n", otaStageName());
 }
+// Only the local serial console can request a bounded manual dose.
+void requestManualWater() {
+  ControlStatus status = {};
+  const uint32_t now = millis();
+  if (!controlTaskHandle || !statusQueue || !mqtt.connected() ||
+      xQueuePeek(statusQueue, &status, 0) != pdTRUE || now - status.nowMs >= 1000 ||
+      status.pumpOn || status.otaInhibited || !status.decision.fresh ||
+      strcmp(status.decision.state, "DISARMED") != 0 ||
+      !std::isfinite(status.tank) || status.tank < irrigation::MIN_TANK) {
+    Serial.println("[MANUAL] refused: need disarmed, fresh sensors, sufficient water, MQTT and no OTA lock");
+    return;
+  }
+  bool accepted = false;
+  portENTER_CRITICAL(&configMux);
+  if (runtimeConfig.irrigationEnabled && !runtimeConfig.locallyArmed &&
+      !runtimeConfig.manualMode && !runtimeConfig.otaInhibit) {
+    runtimeConfig.manualMode = true;
+    accepted = true;
+  }
+  portEXIT_CRITICAL(&configMux);
+  if (accepted) Serial.println("[MANUAL] one-shot requested: 30 ml, max 5 s; d stops/disarms");
+  else Serial.println("[MANUAL] refused: enable irrigation and disarm first; no OTA");
+}
+
 void requestRemoteOta() {
   if (otaStage != OtaStage::IDLE || !remoteota::configured() || !otaRxQueue || !controlTaskHandle) {
     Serial.println("[OTA] request refused: busy, missing key or control task"); return;
@@ -904,7 +939,27 @@ void loop() {
   }
   if (Serial.available()) {
     const char cmd = Serial.read();
-    if (cmd == 'm') {
+    static uint8_t manualIndex = 0;
+    static bool manualInvalid = false;
+    static const char manualWord[] = "WATER";
+    if (cmd == 'd') {
+      // Stop remains available even during an incomplete manual command.
+      manualIndex = 0;
+      manualInvalid = false;
+      setLocalArming(false);
+      Serial.println("[SAFE] Disarmed");
+    } else if (manualIndex || manualInvalid || cmd == 'W') {
+      if (cmd == '\r' || cmd == '\n') {
+        if (!manualInvalid && manualIndex == sizeof(manualWord) - 1) requestManualWater();
+        else Serial.println("[MANUAL] use exact WATER followed by Enter");
+        manualIndex = 0;
+        manualInvalid = false;
+      } else if (!manualInvalid && manualIndex < sizeof(manualWord) - 1 && cmd == manualWord[manualIndex]) {
+        ++manualIndex;
+      } else {
+        manualInvalid = true;
+      }
+    } else if (cmd == 'm') {
       Serial.printf("[INFO] Gateway MAC: %s | Channel: %ld\n", WiFi.macAddress().c_str(), (long)WiFi.channel());
     } else if (cmd == 's') {
       requestNode1Snapshot("ทดสอบถ่ายภาพผ่าน Serial");
@@ -913,13 +968,10 @@ void loop() {
     } else if (cmd == 'u') {
       releaseRemoteOta(); // Operator must verify Node 2 resumed normal mode.
     } else if (cmd == 'a' && controlTaskHandle) {
-      if (!readRuntimeConfig().otaInhibit && mqtt.connected() && readRuntimeConfig().irrigationEnabled) {
+      if (!readRuntimeConfig().otaInhibit && !readRuntimeConfig().manualMode && mqtt.connected() && readRuntimeConfig().irrigationEnabled) {
         setLocalArming(true);
         Serial.println("[SAFE] Locally armed; watering may start immediately if soil is dry");
-      } else Serial.println("[SAFE] Arm refused: maintenance lock or missing authenticated MQTT/remote enable");
-    } else if (cmd == 'd') {
-      setLocalArming(false);
-      Serial.println("[SAFE] Disarmed");
+      } else Serial.println("[SAFE] Arm refused: manual/maintenance lock or missing authenticated MQTT/remote enable");
     } else if (cmd == 'r' && controlTaskHandle) {
       // Local reset only; inspect equipment before requesting a restart.
       xTaskNotifyGive(controlTaskHandle);

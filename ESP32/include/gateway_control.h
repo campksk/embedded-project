@@ -44,7 +44,7 @@ class GatewayControl {
 public:
     explicit GatewayControl(DosingMode mode = DosingMode::FLOW_SENSOR, float rate = 0)
         : mode_(mode), rate_(rate), controller_(mode, rate) {}
-    GatewayDecision tick(const GatewaySample& s, bool enabled, bool reset = false, float targetSoil = TARGET_SOIL) {
+    GatewayDecision tick(const GatewaySample& s, bool enabled, bool reset = false, float targetSoil = TARGET_SOIL, bool manual = false) {
         const bool fresh = s.soilReceived && s.tankValid &&
             s.nowMs - s.soilSampleMs <= NODE2_CONTROL_STALE_MS &&
             s.nowMs - s.tankSampleMs <= TANK_STALE_MS;
@@ -65,11 +65,11 @@ public:
         }
         if (!calibrated) return {"FAULT", "TIMED_UNCALIBRATED", false, 0, 0, 0, fresh && valid};
         if (!started_) {
-            if (!fresh || !valid) return {"WAIT_SENSOR", "WAIT_SENSOR", false, 0, 0, 0, false};
+            if (!manual && (!fresh || !valid)) return {"WAIT_SENSOR", "WAIT_SENSOR", false, 0, 0, 0, false};
             started_ = true;
         }
-        if (reset && fresh && valid && s.tank >= MIN_TANK) controller_.resetFault();
-        auto out = controller_.tick({s.nowMs, s.soil, s.tank, s.totalMl, s.soilSampleMs, fresh}, targetSoil);
+        if (!manual && reset && fresh && valid && s.tank >= MIN_TANK) controller_.resetFault();
+        auto out = controller_.tick({s.nowMs, s.soil, s.tank, s.totalMl, s.soilSampleMs, fresh}, targetSoil, manual);
         return {stateName(out.state), out.reason, out.pumpOn, out.doseMl,
                 fresh && valid && calibrated ? previewMl : 0, fresh && valid ? preview.error : 0, fresh && valid};
     }
