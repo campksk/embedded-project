@@ -115,6 +115,28 @@ Node1Snapshot readNode1() {
   return s;
 }
 
+const char *plantHealthName(uint8_t status) {
+  static const char *const names[] = {
+    "ใบปกติ",
+    "ใบเหลืองขาดน้ำ",
+    "ใบผิดปกติ"
+  };
+  return status < sizeof(names) / sizeof(names[0]) ? names[status] : "ไม่ทราบ";
+}
+
+const char *diseaseClassName(int classIndex) {
+  static const char *const names[DISEASE_CLASS_COUNT] = {
+    "โรคใบจุดแบคทีเรีย",
+    "โรคใบจุดเซอร์โคสปอรา",
+    "โรคใบหงิก",
+    "ใบปกติ",
+    "ภาวะขาดสารอาหาร",
+    "โรคราแป้ง"
+  };
+  return classIndex >= 0 && classIndex < DISEASE_CLASS_COUNT
+      ? names[classIndex] : "ไม่ทราบ";
+}
+
 // Node 2 callback, tank task and control task exchange coherent snapshots.
 struct Node2Sample { int raw; int soil; float temp; uint32_t receivedMs; };
 struct TankSample { float pct; uint32_t sampledMs; bool valid; };
@@ -475,6 +497,8 @@ void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
   } else if (fromNode1 && data[0] == HEADER_DISEASE_RESULT && len == sizeof(DiseaseResultPacket)) {
     DiseaseResultPacket pkt;
     memcpy(&pkt, data, sizeof(pkt));
+    if (pkt.class_index >= DISEASE_CLASS_COUNT ||
+        !(pkt.confidence >= 0.0f && pkt.confidence <= 1.0f)) return;
     const uint32_t received = millis();
     portENTER_CRITICAL(&node1Mux);
     node1DiseaseImageId = pkt.image_id;
@@ -845,12 +869,15 @@ void loop() {
   portEXIT_CRITICAL(&imageMux);
   if (upload) {
     const auto n1 = readNode1();
-    String diseaseText = (n1.diseaseClass >= 0 && n1.diseaseImageId == uploadId)
-      ? ("Class " + String(n1.diseaseClass) + " (" + String(n1.diseaseConf * 100.0f, 1) + "%)") : "N/A";
+    String diseaseText = (n1.diseaseClass >= 0 &&
+                          n1.diseaseClass < DISEASE_CLASS_COUNT &&
+                          n1.diseaseImageId == uploadId)
+      ? (String(diseaseClassName(n1.diseaseClass)) + " (" +
+         String(n1.diseaseConf * 100.0f, 1) + "%)") : "N/A";
     String msg = "🌿 **Smart Pot Report** (" + (pendingDiscordReason.length() ? pendingDiscordReason : "อัปเดตตามรอบเวลา") + ")" +
       "\n• ความชื้นดิน: " + (haveStatus && status.node2Online && status.soil >= 0 ? String(status.soil, 1) + "%" : "N/A") +
       " | อุณหภูมิ: " + (haveStatus && status.node2Online ? String(status.temp, 1) + "°C" : "N/A") +
-      "\n• แสง: " + String(n1.lux, 1) + " lx | สถานะใบ: " + String(n1.plantStatus) +
+      "\n• แสง: " + String(n1.lux, 1) + " lx | สถานะใบ: " + String(plantHealthName(n1.plantStatus)) +
       "\n• ผล AI โรคพริก: " + diseaseText;
     sendDiscordWithImage(msg, imgBuffer, uploadLen);
     portENTER_CRITICAL(&imageMux);

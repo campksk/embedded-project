@@ -10,7 +10,7 @@
 #define HEADER_NODE2_DATA     0x04
 #define HEADER_DISEASE_RESULT 0x05
 #define CHUNK_DATA_SIZE       230
-#define DISEASE_CLASS_COUNT   5
+#define DISEASE_CLASS_COUNT   6
 
 // สถานะสุขภาพพืชจากการวิเคราะห์ภาพบน Node 1
 enum PlantHealthCode : uint8_t {
