@@ -49,10 +49,9 @@ uint8_t bh1750Addr       = 0x23;
 
 // ตั้งรอบเวลาส่งข้อมูล
 const unsigned long TELEMETRY_INTERVAL_MS = 15000;   // ส่งค่าแสง + สถานะ AI ทุก 15 วินาที
-const unsigned long PHOTO_INTERVAL_MS     = 1800000; // ส่งภาพอัตโนมัติทุก 30 นาที (หรือเมื่อ Gateway สั่ง)
+// ถ่ายภาพเมื่อ Gateway สั่งเท่านั้น (Gateway เป็นผู้ตั้งเวลาและ retry)
 
 unsigned long lastTelemetryTime = 0;
-unsigned long lastPhotoTime     = 0;
 uint16_t currentImageId         = 0;
 volatile bool triggerSnapNow    = false;
 volatile bool sendDone          = false;
@@ -555,18 +554,19 @@ void setup() {
   peer.encrypt = false;
   esp_now_add_peer(&peer);
 
-  captureAndSendImage();
+  // ไม่ถ่ายภาพตอนบูต: ส่ง telemetry ให้ Gateway เห็นว่าออนไลน์ แล้วรอคำสั่งถ่ายภาพ
+  sendTelemetry();
   lastTelemetryTime = millis();
-  lastPhotoTime     = millis();
 }
 
 void loop() {
   unsigned long now = millis();
-  if (triggerSnapNow || (now - lastPhotoTime >= PHOTO_INTERVAL_MS)) {
+  if (triggerSnapNow) {
     triggerSnapNow    = false;
-    lastPhotoTime     = now;
     lastTelemetryTime = now;
     captureAndSendImage();
+    triggerSnapNow    = false;   // ทิ้งคำสั่งซ้ำที่เข้ามาระหว่างถ่าย (retry จาก Gateway) กันถ่ายซ้ำ
+    lastTelemetryTime = millis();
   } else if (now - lastTelemetryTime >= TELEMETRY_INTERVAL_MS) {
     lastTelemetryTime = now;
     sendTelemetry();

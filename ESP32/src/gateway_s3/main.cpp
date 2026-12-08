@@ -197,6 +197,21 @@ constexpr size_t MAX_CHUNKS = (MAX_IMAGE_SIZE + CHUNK_DATA_SIZE - 1) / CHUNK_DAT
 bool chunkSeen[MAX_CHUNKS] = {};
 portMUX_TYPE imageMux = portMUX_INITIALIZER_UNLOCKED;
 String pendingDiscordReason      = "";
+uint32_t snapshotRequestedMs = 0;                 // เวลาที่ขอรูปจาก Node1 (0 = ไม่มีคำขอค้าง)
+uint32_t lastDiscordReportMs = 0;                 // เวลาที่ส่งรายงานล่าสุด
+constexpr uint32_t SNAPSHOT_TIMEOUT_MS = 20000;   // รอรูปเกินนี้ถือว่า Node1 ไม่ตอบ
+constexpr uint32_t FALLBACK_REPORT_MS  = 1860000; // 31 นาที (เผื่อจากรอบถ่ายภาพ 30 นาทีของ Node1)
+constexpr uint32_t IMAGE_STALL_MS      = 10000;   // รูปค้างไม่ครบเกินนี้ถือว่าส่งไม่สำเร็จ
+uint32_t lastChunkMs = 0;                         // เวลาที่ได้รับ chunk รูปล่าสุด
+int32_t  stalledReportedId = -1;                  // image_id ที่แจ้ง "ส่งไม่ครบ" ไปแล้ว
+// ===== Gateway เป็นผู้คุมการถ่ายภาพของ Node1 =====
+constexpr uint32_t PHOTO_SCHEDULE_MS  = 1800000;  // สั่ง Node1 ถ่ายภาพทุก 30 นาที
+constexpr uint32_t SNAPSHOT_RETRY_MS  = 8000;     // สั่งแล้วไม่มี chunk เข้ามา → ส่งคำสั่งซ้ำ
+constexpr uint8_t  SNAPSHOT_MAX_TRIES = 3;        // ส่งคำสั่งสูงสุดกี่ครั้งต่อหนึ่งคำขอ
+uint32_t lastScheduledSnapMs = 0;                 // เวลาที่สั่งถ่ายล่าสุด (ทุกสาเหตุ)
+uint32_t snapshotCmdSentMs   = 0;                 // เวลาที่ส่งคำสั่งครั้งล่าสุด
+uint8_t  snapshotAttempts    = 0;                 // จำนวนครั้งที่ส่งคำสั่งของคำขอปัจจุบัน
+bool     scheduleStarted     = false;             // เคยสั่งถ่ายหลังบูตแล้วหรือยัง
 
 // ตัวแปรคุมปั๊มและการไหล
 volatile uint32_t flowPulseCount = 0;
@@ -432,10 +447,20 @@ void releaseRemoteOta() {
   Serial.println("[OTA] released; pump remains disarmed until normal local a command");
 }
 
-void requestNode1Snapshot(const String &reason) {
-  pendingDiscordReason = reason;
+static void sendSnapCommand() {
   CommandPacket cmd = {HEADER_CMD_SNAP, 1};
   esp_now_send(node1MAC, (uint8_t*)&cmd, sizeof(cmd));
+}
+
+void requestNode1Snapshot(const String &reason) {
+  const uint32_t t = millis();
+  pendingDiscordReason = reason;
+  snapshotRequestedMs = t | 1;   // | 1 กันค่าเป็น 0
+  snapshotCmdSentMs   = t;
+  snapshotAttempts    = 1;
+  lastScheduledSnapMs = t;       // ทุกการสั่งถ่ายรีเซ็ตรอบ 30 นาที ไม่ให้ถ่ายซ้อนกัน
+  scheduleStarted     = true;
+  sendSnapCommand();
 }
 
 // ===== ESP-NOW: preserve packet layout and node addresses =====
@@ -507,6 +532,7 @@ void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
         memcpy(imgBuffer + offset, pkt.data, pkt.payload_len);
         chunkSeen[pkt.chunk_index] = true;
         ++receivedChunks;
+        lastChunkMs = millis();
         if (offset + pkt.payload_len > imgTotalBytes) imgTotalBytes = offset + pkt.payload_len;
         if (receivedChunks == expectedChunks) imageReadyToUpload = true;
       }
@@ -516,58 +542,57 @@ void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
 }
 
 // ===== ส่งแจ้งเตือน + แนบรูปภาพเข้า Discord Webhook =====
-void sendDiscordWithImage(const String &message, const uint8_t *jpgData, size_t jpgLen) {
-  String url = String(DISCORD_WEBHOOK_URL);
-  String path = url.substring(String("https://discord.com").length());
+bool sendDiscordWithImage(const String &message, const uint8_t *jpgData, size_t jpgLen) {
+  const String url = String(DISCORD_WEBHOOK_URL);
+  const String prefix = "https://discord.com";
+  if (!url.startsWith(prefix + "/api/webhooks/")) {
+    Serial.println("[DISCORD] Invalid webhook URL (must start with https://discord.com/api/webhooks/)");
+    return false;
+  }
+  const String path = url.substring(prefix.length());
 
-WiFiClientSecure client;
+  WiFiClientSecure client;
 
-if (DISCORD_VERIFY_TLS) {
-
+  if (DISCORD_VERIFY_TLS) {
     // Secure Mode
     if (!DISCORD_ROOT_CA[0] || !cloudClockReady()) {
-        Serial.println("[DISCORD] CA or clock unavailable");
-        return;
+      Serial.println("[DISCORD] CA or clock unavailable");
+      return false;
     }
-
     client.setCACert(DISCORD_ROOT_CA);
-
-} else {
-
+  } else {
     // Temporary Demo Mode: no server verification
     client.setInsecure();
+    Serial.println("[DISCORD] WARNING: TLS verification disabled");
+  }
 
-    Serial.println(
-        "[DISCORD] WARNING: TLS verification disabled"
-    );
-}
-
-client.setHandshakeTimeout(8);
+  client.setHandshakeTimeout(8);
 
   if (!client.connect("discord.com", 443)) {
     Serial.println("[DISCORD] Connection failed");
-    return;
+    return false;
   }
 
-  String boundary = "----SmartPotBoundary7MA4YWxkTrZu0gW";
+  const String boundary = "----SmartPotBoundary7MA4YWxkTrZu0gW";
   JsonDocument discordDoc;
   discordDoc["content"] = message;
   String jsonPayload;
   serializeJson(discordDoc, jsonPayload);
 
-  String bodyHead = "--" + boundary + "\r\n"
-                    "Content-Disposition: form-data; name=\"payload_json\"\r\n"
-                    "Content-Type: application/json\r\n\r\n" + jsonPayload + "\r\n";
+  const String bodyHead = "--" + boundary + "\r\n"
+                          "Content-Disposition: form-data; name=\"payload_json\"\r\n"
+                          "Content-Type: application/json\r\n\r\n" + jsonPayload + "\r\n";
 
   String fileHead = "";
-  String bodyTail = "\r\n--" + boundary + "--\r\n";
-  if (jpgData != nullptr && jpgLen > 0) {
+  const String bodyTail = "\r\n--" + boundary + "--\r\n";
+  const bool hasImage = (jpgData != nullptr && jpgLen > 0);
+  if (hasImage) {
     fileHead = "--" + boundary + "\r\n"
                "Content-Disposition: form-data; name=\"files[0]\"; filename=\"smartpot.jpg\"\r\n"
                "Content-Type: image/jpeg\r\n\r\n";
   }
 
-  size_t totalLen = bodyHead.length() + fileHead.length() + jpgLen + bodyTail.length();
+  const size_t totalLen = bodyHead.length() + fileHead.length() + (hasImage ? jpgLen : 0) + bodyTail.length();
   client.println("POST " + path + " HTTP/1.1");
   client.println("Host: discord.com");
   client.println("Content-Type: multipart/form-data; boundary=" + boundary);
@@ -575,19 +600,58 @@ client.setHandshakeTimeout(8);
   client.println("Connection: close");
   client.println();
   client.print(bodyHead);
-  if (jpgData != nullptr && jpgLen > 0) {
+  if (hasImage) {
     client.print(fileHead);
     size_t sent = 0;
     while (sent < jpgLen) {
-      size_t chunk = min((size_t)1024, jpgLen - sent);
+      const size_t chunk = min((size_t)1024, jpgLen - sent);
       const size_t written = client.write(jpgData + sent, chunk);
-      if (written == 0) { client.stop(); return; }
+      if (written == 0) {
+        Serial.println("[DISCORD] Image upload stalled");
+        client.stop();
+        return false;
+      }
       sent += written;
     }
   }
   client.print(bodyTail);
+
+  // ===== อ่าน HTTP status line เพื่อยืนยันว่าส่งสำเร็จจริง =====
+  const uint32_t t0 = millis();
+  while (client.connected() && !client.available() && millis() - t0 < 5000) delay(10);
+  const String statusLine = client.readStringUntil('\n');   // เช่น "HTTP/1.1 204 No Content"
   client.stop();
-  Serial.println("[DISCORD] Request sent; HTTP delivery not verified");
+
+  int code = 0;
+  const int sp = statusLine.indexOf(' ');
+  if (sp > 0) code = statusLine.substring(sp + 1, sp + 4).toInt();
+
+  Serial.println("[DISCORD] " + (statusLine.length() ? statusLine : String("no response")));
+  return code >= 200 && code < 300;
+}
+
+// ===== สร้างข้อความรายงาน: ส่วนของ Node1 แสดง N/A เมื่อออฟไลน์ (ไม่โชว์ค่าเก่าค้าง) =====
+String buildReport(const String &reason, bool haveStatus, const ControlStatus &status,
+                   const Node1Snapshot &n1, bool node1Online, bool hasImage, uint16_t imageId) {
+  String diseaseText = "N/A";
+  if (node1Online && hasImage && n1.diseaseClass >= 0 && n1.diseaseImageId == imageId)
+    diseaseText = "Class " + String(n1.diseaseClass) + " (" + String(n1.diseaseConf * 100.0f, 1) + "%)";
+
+  const bool n2 = haveStatus && status.node2Online;
+  String msg = "🌿 **Smart Pot Report** (";
+  msg += reason.length() ? reason : String("อัปเดตตามรอบเวลา");
+  msg += ")";
+  if (!node1Online) msg += "\n⚠️ Node1 (กล้อง) ออฟไลน์ — ไม่มีรูป/แสง/ผล AI";
+  msg += "\n• ความชื้นดิน: ";
+  msg += (n2 && status.soil >= 0) ? String(status.soil, 1) + "%" : String("N/A");
+  msg += " | อุณหภูมิ: ";
+  msg += n2 ? String(status.temp, 1) + "°C" : String("N/A");
+  msg += "\n• แสง: ";
+  msg += node1Online ? String(n1.lux, 1) + " lx" : String("N/A");
+  msg += " | สถานะใบ: ";
+  msg += node1Online ? String(n1.plantStatus) : String("N/A");
+  msg += "\n• ผล AI โรคพริก: " + diseaseText;
+  return msg;
 }
 
 // ===== รับคำสั่งและ Config ระยะไกลผ่าน MQTT =====
@@ -647,6 +711,7 @@ void ensureConnections() {
   static uint32_t lastWiFiAttempt = 0, lastMqttAttempt = 0;
   static bool wifiAttempted = false, mqttAttempted = false;
   static bool clockStarted = false;
+  static bool psDisabled = false;   // WiFi modem sleep ปิดแล้วหรือยัง (รีเซ็ตเมื่อหลุด)
   static uint32_t lastClockLog = 0;
   const uint32_t now = millis();
   if (WiFi.status() != WL_CONNECTED) {
@@ -655,7 +720,14 @@ void ensureConnections() {
       lastWiFiAttempt = now;
       WiFi.begin(WIFI_SSID, WIFI_PASS);
     }
+    psDisabled = false;
     return;
+  }
+  // ปิด WiFi modem sleep: ถ้าเปิดอยู่ วิทยุจะหลับระหว่าง beacon ทำให้ ESP-NOW รับ burst รูปจาก Node1 ไม่ครบ
+  if (!psDisabled) {
+    WiFi.setSleep(false);
+    psDisabled = true;
+    Serial.println("[WIFI] modem sleep disabled (reliable ESP-NOW RX)");
   }
   // Start SNTP asynchronously on network task; never block control task.
   if (!clockStarted) {
@@ -844,19 +916,83 @@ void loop() {
   }
   portEXIT_CRITICAL(&imageMux);
   if (upload) {
+    Serial.printf("[IMG] #%u complete, %u bytes — uploading to Discord\n", uploadId, (unsigned)uploadLen);
     const auto n1 = readNode1();
-    String diseaseText = (n1.diseaseClass >= 0 && n1.diseaseImageId == uploadId)
-      ? ("Class " + String(n1.diseaseClass) + " (" + String(n1.diseaseConf * 100.0f, 1) + "%)") : "N/A";
-    String msg = "🌿 **Smart Pot Report** (" + (pendingDiscordReason.length() ? pendingDiscordReason : "อัปเดตตามรอบเวลา") + ")" +
-      "\n• ความชื้นดิน: " + (haveStatus && status.node2Online && status.soil >= 0 ? String(status.soil, 1) + "%" : "N/A") +
-      " | อุณหภูมิ: " + (haveStatus && status.node2Online ? String(status.temp, 1) + "°C" : "N/A") +
-      "\n• แสง: " + String(n1.lux, 1) + " lx | สถานะใบ: " + String(n1.plantStatus) +
-      "\n• ผล AI โรคพริก: " + diseaseText;
+    const bool node1Online = n1.seenMs != 0 && millis() - n1.seenMs <= NODE_STALE_MS;
+    const String msg = buildReport(pendingDiscordReason, haveStatus, status,
+                                   n1, node1Online, true, uploadId);
     sendDiscordWithImage(msg, imgBuffer, uploadLen);
     portENTER_CRITICAL(&imageMux);
     imageUploading = false;
     portEXIT_CRITICAL(&imageMux);
     pendingDiscordReason = "";
+    snapshotRequestedMs = 0;
+    lastDiscordReportMs = millis();
+  }
+
+  // ===== Gateway คุมการถ่ายภาพ: ตั้งเวลา + ส่งคำสั่งซ้ำถ้า Node1 ไม่เริ่มส่งรูป =====
+  {
+    const uint32_t t = millis();
+    portENTER_CRITICAL(&imageMux);
+    const bool imageBusy = imageReadyToUpload || imageUploading;
+    const bool receiving = imageStarted && receivedChunks < expectedChunks &&
+                           t - lastChunkMs < IMAGE_STALL_MS;
+    portEXIT_CRITICAL(&imageMux);
+    const auto n1 = readNode1();
+    const bool node1Online = n1.seenMs != 0 && t - n1.seenMs <= NODE_STALE_MS;
+
+    if (snapshotRequestedMs != 0) {
+      // มีคำขอค้างอยู่: ถ้ายังไม่มี chunk เข้ามาเลยหลังสั่ง ให้ส่งคำสั่งซ้ำ (Node1 ที่กำลังถ่ายอยู่จะไม่ถูกสั่งซ้ำ)
+      const bool noChunkSinceRequest = (int32_t)(lastChunkMs - snapshotRequestedMs) < 0;
+      if (noChunkSinceRequest && !receiving && snapshotAttempts < SNAPSHOT_MAX_TRIES &&
+          t - snapshotCmdSentMs >= SNAPSHOT_RETRY_MS) {
+        ++snapshotAttempts;
+        snapshotCmdSentMs = t;
+        Serial.printf("[SNAP] no image yet — resend command (%u/%u)\n",
+                      (unsigned)snapshotAttempts, (unsigned)SNAPSHOT_MAX_TRIES);
+        sendSnapCommand();
+      }
+    } else if (!imageBusy && node1Online && WiFi.status() == WL_CONNECTED &&
+               (!scheduleStarted || t - lastScheduledSnapMs >= PHOTO_SCHEDULE_MS)) {
+      Serial.println("[SNAP] scheduled snapshot");
+      requestNode1Snapshot("อัปเดตตามรอบเวลา");
+    }
+  }
+
+  // ===== Fallback: ถ้ารูปจาก Node1 ไม่มา/มาไม่ครบ → ส่งรายงานข้อความล้วนจากข้อมูล Node2 =====
+  {
+    const uint32_t t = millis();
+    portENTER_CRITICAL(&imageMux);
+    const bool imageBusy = imageReadyToUpload || imageUploading;
+    const bool stalled = imageStarted && !imageBusy && receivedChunks < expectedChunks &&
+                         t - lastChunkMs >= IMAGE_STALL_MS && (int32_t)currentImgId != stalledReportedId;
+    const uint16_t gotChunks = receivedChunks, wantChunks = expectedChunks, stalledId = currentImgId;
+    portEXIT_CRITICAL(&imageMux);
+
+    const auto n1 = readNode1();
+    const bool node1Online = n1.seenMs != 0 && t - n1.seenMs <= NODE_STALE_MS;
+    const bool snapTimedOut = snapshotRequestedMs != 0 && t - snapshotRequestedMs >= SNAPSHOT_TIMEOUT_MS;
+    const bool periodicDue  = t - lastDiscordReportMs >= FALLBACK_REPORT_MS;
+
+    if (!imageBusy && (stalled || snapTimedOut || periodicDue)) {
+      String reason = pendingDiscordReason.length() ? pendingDiscordReason : String("อัปเดตตามรอบเวลา");
+      if (stalled) {
+        stalledReportedId = stalledId;
+        reason += " (รูปจาก Node1 ส่งไม่ครบ " + String(gotChunks) + "/" + String(wantChunks) + " ชิ้น)";
+        Serial.printf("[IMG] #%u incomplete %u/%u chunks — sending text-only report\n",
+                      stalledId, gotChunks, wantChunks);
+      } else if (!node1Online) {
+        reason += " (Node1 ออฟไลน์)";
+      } else {
+        reason += " (ไม่ได้รับรูปจาก Node1)";
+        Serial.println("[IMG] no image received — sending text-only report");
+      }
+      sendDiscordWithImage(buildReport(reason, haveStatus, status, n1, node1Online, false, 0),
+                           nullptr, 0);
+      pendingDiscordReason = "";
+      snapshotRequestedMs = 0;
+      lastDiscordReportMs = t;
+    }
   }
   const uint32_t now = millis();
   if (now - lastPublishTime >= 5000) {
