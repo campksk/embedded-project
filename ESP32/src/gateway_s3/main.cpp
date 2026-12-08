@@ -115,6 +115,28 @@ Node1Snapshot readNode1() {
   return s;
 }
 
+const char *plantHealthName(uint8_t status) {
+  static const char *const names[] = {
+    "ใบปกติ",
+    "ใบเหลืองขาดน้ำ",
+    "ใบผิดปกติ"
+  };
+  return status < sizeof(names) / sizeof(names[0]) ? names[status] : "ไม่ทราบ";
+}
+
+const char *diseaseClassName(int classIndex) {
+  static const char *const names[DISEASE_CLASS_COUNT] = {
+    "โรคใบจุดแบคทีเรีย",
+    "โรคใบจุดเซอร์โคสปอรา",
+    "โรคใบหงิก",
+    "ใบปกติ",
+    "ภาวะขาดสารอาหาร",
+    "โรคราแป้ง"
+  };
+  return classIndex >= 0 && classIndex < DISEASE_CLASS_COUNT
+      ? names[classIndex] : "ไม่ทราบ";
+}
+
 // Node 2 callback, tank task and control task exchange coherent snapshots.
 struct Node2Sample { int raw; int soil; float temp; uint32_t receivedMs; };
 struct TankSample { float pct; uint32_t sampledMs; bool valid; };
@@ -500,6 +522,8 @@ void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
   } else if (fromNode1 && data[0] == HEADER_DISEASE_RESULT && len == sizeof(DiseaseResultPacket)) {
     DiseaseResultPacket pkt;
     memcpy(&pkt, data, sizeof(pkt));
+    if (pkt.class_index >= DISEASE_CLASS_COUNT ||
+        !(pkt.confidence >= 0.0f && pkt.confidence <= 1.0f)) return;
     if (pkt.class_index >= DISEASE_CLASS_COUNT ||
         !(pkt.confidence >= 0.0f && pkt.confidence <= 1.0f)) return;
     const uint32_t received = millis();
