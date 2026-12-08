@@ -7,15 +7,17 @@
 #include <Wire.h>
 #include <esp_heap_caps.h>
 #include <math.h>
+#include <TensorFlowLite_ESP32.h>
 #include "protocol.h"
-#include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/micro/micro_mutable_op_resolver.h"
+#include "tensorflow/lite/micro/all_ops_resolver.h"
+#include "tensorflow/lite/micro/micro_error_reporter.h"
+#include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/schema/schema_generated.h"
-#include "tensorflow/lite/version.h"
 #include "model_data.h"
 
 // ===== 1. ตั้งค่า MAC Address ของ Gateway และชื่อ Wi-Fi เพื่อล็อก Channel =====
-uint8_t gatewayMAC[]   = {0x80, 0xB5, 0x4E, 0xC1, 0xB3, 0xF4}; // <-- แก้เป็น MAC ของ ESP32-S3
+uint8_t gatewayMAC[]   = {0x8C, 0x45, 0x98, 0x90, 0x62, 0xBC}; // <-- แก้เป็น MAC ของ ESP32-S3
 const char* targetSSID = "YOUR_WIFI_SSID";                     // <-- ชื่อ Wi-Fi 2.4GHz เดียวกับ Gateway
 const uint8_t fallbackChannel = 1;
 
@@ -205,7 +207,8 @@ bool initChiliClassifier() {
   }
 
   static tflite::MicroInterpreter interpreter(
-    model, resolver, chiliTensorArena, CHILI_TENSOR_ARENA_SIZE);
+    model, resolver, chiliTensorArena, CHILI_TENSOR_ARENA_SIZE,
+    nullptr, nullptr, nullptr);
   chiliInterpreter = &interpreter;
   if (chiliInterpreter->AllocateTensors() != kTfLiteOk) {
     Serial.println("[AI] AllocateTensors failed; increase the tensor arena if needed");
